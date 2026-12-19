@@ -7,6 +7,7 @@ require TLS 1.2 or newer and a certificate signed by the bus CA
 fallback. Private key material is only ever handled as a path.
 """
 import os
+import re
 import ssl
 
 from rmake import errors
@@ -60,6 +61,36 @@ class BusTls(object):
 def checkConfig(cfg):
     """Raise RmakeError naming a missing or unreadable bus TLS setting."""
     BusTls.fromConfig(cfg)
+
+
+_PEM_CERT = re.compile(
+    r'-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----', re.S)
+
+
+def certDer(path):
+    """
+    DER encoding of the first certificate in a PEM file (the leaf, when the
+    file holds a chain). Reads the certificate only, never the key.
+    """
+    with open(path) as f:
+        found = _PEM_CERT.search(f.read())
+    if not found:
+        raise errors.RmakeError('%s holds no certificate' % path)
+    return ssl.PEM_cert_to_DER_cert(found.group(0))
+
+
+def peerNames(peercert):
+    """
+    The names a peer certificate vouches for, from SSLSocket.getpeercert():
+    its subject commonName values and its DNS subjectAltName entries. IP and
+    other SAN types are not names. Comparison is exact and case sensitive.
+    """
+    names = []
+    for rdn in peercert.get('subject', ()):
+        names.extend(value for key, value in rdn if key == 'commonName')
+    names.extend(value for kind, value in peercert.get('subjectAltName', ())
+                 if kind == 'DNS')
+    return tuple(dict.fromkeys(names))
 
 
 def _loadedContext(protocol, tls):

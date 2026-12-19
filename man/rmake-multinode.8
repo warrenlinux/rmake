@@ -36,7 +36,9 @@ Port that the rMake server is running its message bus on.  This value must match
 Defaults to 50900.
 .TP 4
 .B messageBusCert, messageBusKey, messageBusCA
-Paths of the certificate and private key this host presents on the message bus, and of the CA certificate that signs every certificate the bus accepts.  The message bus uses mutual TLS (TLS 1.2 or newer) and there is no plaintext mode: the server refuses to start unless all three are set and readable, and a node without them cannot connect.  Set the same three values in the server's serverrc and in each node's noderc.  The certificate must be valid for the host name the bus is reached by (a DNS or IP subject alternative name), and the key file should be readable only by the rMake user.
+Paths of the certificate and private key this host presents on the message bus, and of the CA certificate that signs every certificate the bus accepts.  The message bus uses mutual TLS (TLS 1.2 or newer) and there is no plaintext mode: the server refuses to start unless all three are set and readable, and a node without them cannot connect.  Set them in the server's serverrc, in each node's noderc (with the node's own certificate) and in the rmakerc of command-line clients.  The certificate must be valid for the host name the bus is reached by (a DNS or IP subject alternative name), and the key file should be readable only by the rMake user.
+.IP
+The bus ties every session to its certificate.  A session that presents the server's own certificate (the one in the bus's messageBusCert, so the server, its dispatcher, builder proxies and subscribers, and rmake-admin must all use the certificate set in serverrc; rotating it needs a restart of the bus) may use any session class.  Any other certificate from the CA may connect only as a build node (class WORKER) or a command-line client (class CLI); a node certificate cannot register as the dispatcher, a proxy, a subscriber or admin, and cannot take over a disconnected session of one.  A node registers under the name in its noderc, and the bus refuses the registration, closes the session and logs both values unless that name equals the certificate's common name or one of its DNS subject alternative names (compared exactly, IP addresses do not count).  A node certificate therefore needs the node's name as its common name or as a DNS name.  The command-line client (rmake monitor, rmake commit and rmake build waiting on a job) takes messageBusCert, messageBusKey and messageBusCA from its rmakerc, and fails with an error naming the setting when one is missing.
 .TP 4
 .B rmakeUrl
 Location at which to serve rMake.  Can be one of the following:
@@ -56,6 +58,8 @@ Messages sent to different components of the multinode system are sent here in d
 .I <logDir>/messagebus.log
 Log for the messagebus, describing connections and communications sent by the messagebus.
 .SH BUGS
+The bus authenticates who a session is, not what it may do: any certificate from the bus CA connected as a node or command-line client can still subscribe to any channel, including the command channel, and send messages about jobs that are not its own.
+.br
 You can report rmake bugs at http://issues.rpath.com/
 .\"
 .\"

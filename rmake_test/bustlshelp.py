@@ -72,6 +72,10 @@ class BusCerts(object):
                         a second, unrelated CA and a cert/key it signed
     wrongNameCert, wrongNameKey
                         signed by the bus CA but valid only for other.example
+    nodeCert, nodeKey   a build node's cert: CN node-a, DNS SANs node-a and
+                        node-a.example
+    sanNodeCert, sanNodeKey
+                        CN node-x, but its only DNS SAN is node-b2
     """
 
     def __init__(self):
@@ -85,6 +89,10 @@ class BusCerts(object):
                                                   otherKey, _SAN)
         self.wrongNameCert, self.wrongNameKey = _makeLeaf(
             d, 'wrongname', self.ca, caKey, 'DNS:other.example')
+        self.nodeCert, self.nodeKey = _makeLeaf(
+            d, 'node-a', self.ca, caKey, 'DNS:node-a,DNS:node-a.example')
+        self.sanNodeCert, self.sanNodeKey = _makeLeaf(
+            d, 'node-x', self.ca, caKey, 'DNS:node-b2')
 
     def tls(self):
         """BusTls for a certificate the bus CA signed."""
@@ -97,6 +105,14 @@ class BusCerts(object):
     def wrongNameTls(self):
         """BusTls whose cert has the bus CA but a name that is not ours."""
         return bustls.BusTls(self.wrongNameCert, self.wrongNameKey, self.ca)
+
+    def nodeTls(self):
+        """BusTls for the build node certificate (node-a)."""
+        return bustls.BusTls(self.nodeCert, self.nodeKey, self.ca)
+
+    def sanNodeTls(self):
+        """BusTls for the node certificate whose only DNS SAN is node-b2."""
+        return bustls.BusTls(self.sanNodeCert, self.sanNodeKey, self.ca)
 
     def setConfig(self, cfg):
         cfg.messageBusCert = self.cert

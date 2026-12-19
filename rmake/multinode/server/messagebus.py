@@ -43,6 +43,7 @@ import urllib.request, urllib.parse, urllib.error
 
 from rmake import errors
 from rmake.lib import apirpc
+from rmake.lib import xmlrpc_null
 from rmake.lib.apiutils import api, api_parameters, api_return, freeze
 from rmake.lib.daemon import daemonize, setDebugHook
 
@@ -52,6 +53,23 @@ from rmake.messagebus import messages
 from rmake.messagebus import bustls
 from rmake.messagebus import rpclib
 from rmake.messagebus.busclient import ConnectionClosed
+
+
+# Who may be what on the bus (FR-4). Every session has already proved it holds
+# a certificate from the bus CA. The bus then treats the certificate that is
+# byte-for-byte its own (messageBusCert, which the server-side components are
+# configured with too) as the server's identity:
+#   - a session with the server certificate may use any session class, and
+#     may register under any node name (the functional harness runs every
+#     component on that one certificate);
+#   - any other certificate is a build node or a command-line client: it may
+#     only use these session classes, and a node may only register under a
+#     name its certificate carries (CN or DNS SAN).
+# A node certificate therefore cannot become the dispatcher, a proxy, a
+# subscriber or admin, and cannot take over their session ids.
+NODE_SESSION_CLASSES = ('WORKER', 'CLI')
+# node types a non-server session may announce on /register
+NODE_REGISTRATION_TYPES = ('WORKER', 'CLIENT')
 
 
 class MessageBus(apirpc.ApiServer):
@@ -70,6 +88,7 @@ class MessageBus(apirpc.ApiServer):
     """
     def __init__(self, host, port, logPath, messagePath=None, *, tls):
         sslContext = bustls.makeServerContext(tls)
+        self._serverCertDer = bustls.certDer(tls.cert)
         l = logger.MessageBusLogger('messagebus', logPath)
         apirpc.ApiServer.__init__(self, l)
         self._map = {}
@@ -77,6 +96,8 @@ class MessageBus(apirpc.ApiServer):
         self._messageCount = 0
         self._pendingSessions = []
         self._sessions = {}
+        # session id -> DER of the certificate that session registered with
+        self._sessionOwners = {}
         if messagePath:
             self._logger.logMessagesToFile(messagePath)
         self._logger.info('Message bus started, listening on port %s (pid %s)' % (port, os.getpid()))
@@ -116,21 +137,36 @@ class MessageBus(apirpc.ApiServer):
             '%s:[Unregistered, port %s]' % (session.hostname, session.port))
         self._pendingSessions.append(session)
 
+    def isServerCert(self, der):
+        return der == self._serverCertDer
+
+    def _refuse(self, session, why, claimed):
+        """Log a refused session (claimed is attacker text) and close it."""
+        self._logger.error('Refused %s from %s:%s: %s %r; its certificate '
+                           'names %r' % (session.sessionId, session.hostname,
+                                         session.port, why, claimed,
+                                         list(session.peerNames)))
+        raise ConnectionClosed
+
     def completeConnection(self, session, m):
         if session.sessionId and session.sessionId in self._sessions:
             # We're already connected.  Don't resend ACK.
             return
+        sessionClass = m.getSessionClass() or 'Anonymous'
+        if (not session.isServerPeer
+                and sessionClass not in NODE_SESSION_CLASSES):
+            self._refuse(session, 'a server-side session class,',
+                         sessionClass)
         count = self._sessionCount.setdefault(session.hostname, 1)
         status = None
         if m.headers.requestedSessionId:
             sessionId = m.headers.requestedSessionId
-            if sessionId in self._sessions and not self._sessions[sessionId]:
+            # only the certificate a session registered with gets it back
+            if (sessionId in self._sessions and not self._sessions[sessionId]
+                    and self._sessionOwners.get(sessionId) == session.peerDer):
                 status = 'RECONNECTED'
                 self._logger.info('session %s reconnected' % sessionId)
-        if m.getSessionClass():
-            session.setSessionClass(m.getSessionClass())
-        else:
-            session.setSessionClass('Anonymous')
+        session.setSessionClass(sessionClass)
         if not status:
             status = 'CONNECTED'
             sessionId = '%s-%s:%s' % (session.getSessionClass(),
@@ -140,6 +176,7 @@ class MessageBus(apirpc.ApiServer):
 
         session.setSessionId(sessionId)
         self._sessions[sessionId] = session
+        self._sessionOwners[sessionId] = session.peerDer
         self._pendingSessions.remove(session)
 
         for destination in m.getSubscriptions():
@@ -151,7 +188,43 @@ class MessageBus(apirpc.ApiServer):
         m.set(session.sessionId)
         session.sendMessage(m)
 
+    def _claimedNode(self, m):
+        """(node type, name) a REGISTER_NODE message announces, read from a
+        copy of its payload: the dispatcher still gets the bytes as sent."""
+        stream = m.getPayloadStream()
+        position = stream.tell()
+        stream.seek(0)
+        try:
+            frozen = stream.read(m.getPayloadStreamSize())
+        finally:
+            stream.seek(position)
+        nodeType, info = xmlrpc_null.loads(frozen)[0][0]['node']
+        return nodeType, info.get('name')
+
+    def _checkNodeRegistration(self, session, m):
+        """
+        A node registers under the name its certificate carries, and its
+        header (which the dispatcher filters on) must agree with its payload
+        (which the dispatcher trusts).
+        """
+        try:
+            nodeType, name = self._claimedNode(m)
+        except Exception:
+            self._refuse(session, 'an unreadable node registration,', None)
+        if (nodeType != m.headers.nodeType
+                or nodeType not in NODE_REGISTRATION_TYPES):
+            self._refuse(session, 'a node registration of type',
+                         (m.headers.nodeType, nodeType))
+        if nodeType == 'WORKER' and name not in session.peerNames:
+            self._refuse(session, 'a node name its certificate does not '
+                         'carry:', name)
+
     def closeSession(self, session):
+        if session in self._pendingSessions:
+            # never registered: nobody heard of it, so there is no
+            # disconnect to announce and no session id to release
+            self._pendingSessions.remove(session)
+            return
         m = messages.NodeStatus()
         m.set(session.sessionId, 'DISCONNECTED')
         self.sendMessage('/internal/nodes', m)
@@ -206,7 +279,13 @@ class MessageBus(apirpc.ApiServer):
         # Subscribe request -> no response, but listening to that 
         #                      subscription
         try:
+            # logMessage also overwrites the sessionId header with the
+            # session the message arrived on, so a sender cannot pass itself
+            # off as another session
             self._logger.logMessage(m, fromSession)
+            if (m.headers.messageType == 'REGISTER_NODE'
+                    and not fromSession.isServerPeer):
+                self._checkNodeRegistration(fromSession, m)
             if isinstance(m, messages.ConnectionRequest):
                 self.completeConnection(fromSession, m)
             elif not fromSession.isRegistered():
@@ -236,6 +315,8 @@ class MessageBus(apirpc.ApiServer):
                 if not sent:
                     self._logger.info('Message %s %s dropped.',
                             m.getMessageId(), m.headers.messageType)
+        except ConnectionClosed:
+            raise
         except Exception as err:
             self._logger.error('Error handling message %s: %s\n%s' % (
                                m.getMessageId(), err, traceback.format_exc()))
@@ -265,6 +346,9 @@ class SessionManager(bustls.NonBlockingTlsMixin, asyncore.dispatcher):
         self.socket = sock
         self.sessionId = None
         self.sessionClass = None
+        self.peerDer = None
+        self.peerNames = ()
+        self.isServerPeer = False
         self._map = map
         self._handshaking = True
         self._announced = False
@@ -300,6 +384,11 @@ class SessionManager(bustls.NonBlockingTlsMixin, asyncore.dispatcher):
         raise ConnectionClosed
 
     def handshakeDone(self):
+        # who the certificate says this peer is; the bus decides what that
+        # allows (see NODE_SESSION_CLASSES)
+        self.peerDer = self.socket.getpeercert(binary_form=True)
+        self.peerNames = bustls.peerNames(self.socket.getpeercert())
+        self.isServerPeer = self.messageBus.isServerCert(self.peerDer)
         self._announced = True
         self.messageBus.newSession(self)
 

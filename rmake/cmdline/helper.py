@@ -538,7 +538,7 @@ class rMakeHelper(object):
             Creates a silent subscriber that returns when the job is finished.
             @rtype: None
         """
-        jobMonitor = monitor.waitForJob(self.client, jobId)
+        jobMonitor = monitor.waitForJob(self.client, jobId, cfg=self.buildConfig)
         return not self.client.getJob(jobId, withTroves=False).isFailed()
 
     def startChrootSession(self, jobId, troveSpec, command, 
@@ -606,7 +606,8 @@ class rMakeHelper(object):
             jobMonitor = monitor.monitorJob(self.client, jobId,
                                             showTroveDetails = showTroveLogs,
                                             showBuildLogs = showBuildLogs,
-                                            exitOnFinish=exitOnFinish)
+                                            exitOnFinish=exitOnFinish,
+                                            cfg=self.buildConfig)
         except Exception as err:
             if commit:
                 print("Poll interrupted, not committing")

@@ -227,6 +227,12 @@ class BuildConfiguration(conarycfg.ConaryConfiguration, FreezableConfigMixin):
     rmakeUrl            = (CfgString, 'unix:///var/lib/rmake/socket')
     rmakeUser           = (CfgUser, None)
     clientCert = (cfgtypes.CfgPath, None)
+    # the command-line client's certificate for the message bus (rmake
+    # monitor, commit --wait), the key for it and the CA that signs the
+    # bus's certificate
+    messageBusCert = (cfgtypes.CfgPath, None)
+    messageBusKey = (cfgtypes.CfgPath, None)
+    messageBusCA = (cfgtypes.CfgPath, None)
     prebuiltBinaries               = CfgList(CfgTroveTuple)
     ignoreExternalRebuildDeps      = (CfgBool, False)
     ignoreAllRebuildDeps           = (CfgBool, False)
@@ -480,7 +486,10 @@ class SanitizedBuildConfiguration(object):
     @staticmethod
     def __freeze__(cfg):
         cfg = apiutils.freeze('BuildConfiguration', cfg)
-        for key in ('user', 'entitlement', 'rmakeUser'):
+        # the message bus settings are the client's own: a job config crosses
+        # the bus and the nodes need none of them
+        for key in ('user', 'entitlement', 'rmakeUser', 'messageBusCert',
+                    'messageBusKey', 'messageBusCA'):
             cfg.pop(key, None)
         return cfg
 

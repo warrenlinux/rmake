@@ -87,7 +87,8 @@ class MonitorTest(rmakehelp.RmakeHelper):
 
         job = self.newJob(atrv, btrv, ctrv, dtrv, etrv)
         m = monitor.monitorJob(client, job.jobId, serve=False,
-                               showBuildLogs=True, showTroveDetails=True)
+                               showBuildLogs=True, showTroveDetails=True,
+                               cfg=self.buildCfg)
         db = self.openRmakeDatabase()
         a,b,c,d,e = buildTroves = self.makeBuildTroves(job)
         c.addBuildRequirements(['b:runtime'])
@@ -246,7 +247,7 @@ class TestRecipe(PackageRecipe):
         job = self.newJob(atrv)
         m = monitor.monitorJob(client, job.jobId, serve=False,
                                showBuildLogs=True, showTroveDetails=True,
-                               uri=monitorUri)
+                               uri=monitorUri, cfg=self.buildCfg)
         a, = buildTroves = self.makeBuildTroves(job)
 
         self._subscribeServer(client, job, multinode)

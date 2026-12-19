@@ -1,4 +1,5 @@
 """The message bus listens and connects with mutual TLS, and only that."""
+import io
 import os
 import shutil
 import socket
@@ -10,13 +11,18 @@ import types
 import pytest
 
 from rmake import errors
+from rmake.build import buildcfg
 from rmake.lib import logger
 from rmake.messagebus import bustls
 from rmake.messagebus import busclient
 from rmake.messagebus import envelope
 from rmake.messagebus import messageprocessor
 from rmake.messagebus import messages
+from rmake.lib import procutil
+from rmake.multinode import messages as nodemessages
+from rmake.multinode import nodetypes
 from rmake.multinode.server import messagebus
+from rmake.server import client as rmakeclient
 from rmake.server import daemon
 from rmake.server import servercfg
 from rmake_test import bustlshelp
@@ -107,9 +113,9 @@ def frozen(*msgs):
     return b''.join(out)
 
 
-def connectionRequest():
+def connectionRequest(sessionClass='Test', sessionId=None):
     m = messages.ConnectionRequest()
-    m.set(None, None, 'Test', None, [])
+    m.set(None, None, sessionClass, sessionId, [])
     return m
 
 
@@ -144,17 +150,31 @@ def drain(sock):
         return data, type(err).__name__
 
 
+def assertRefused(sock):
+    """The bus closed the session without ever answering it."""
+    data, why = drain(sock)
+    sock.close()
+    # OpenSSL may answer with a TLS alert record; that is not a bus response
+    assert envelope.PLead.magic not in data
+    assert why in ('eof', 'ConnectionResetError')
+
+
+def statusMessage(statusId, sessionId):
+    """A NODE_STATUS for /test as a client of the given session sends it."""
+    m = messages.NodeStatus()
+    m.set(statusId, 'CONNECTED')
+    m.direct('/test')
+    m.stamp('%s:1' % sessionId, sessionId, time.time())
+    return m
+
+
 # -- US-001: the listener --------------------------------------------------
 
 def test_plain_tcp_client_gets_no_bus_response(runningBus):
     sock = socket.create_connection(('127.0.0.1', runningBus.port),
                                     timeout=DEADLINE)
     sock.sendall(frozen(connectionRequest()))
-    data, why = drain(sock)
-    sock.close()
-    # OpenSSL may answer with a TLS alert record; that is not a bus response
-    assert envelope.PLead.magic not in data
-    assert why in ('eof', 'ConnectionResetError')
+    assertRefused(sock)
     assert runningBus.waitForLog('TLS handshake refused')
     assert '127.0.0.1:' in runningBus.log()
     assertNoSession(runningBus)
@@ -222,12 +242,8 @@ def test_two_messages_in_one_write_are_both_delivered(runningBus, certs):
     try:
         b.connect()
         assert waitFor(lambda: (b.poll(), b.isRegistered())[1])
-        first = connectionRequest()
-        second = messages.NodeStatus()
-        second.set('y', 'CONNECTED')
-        second.direct('/test')
-        second.stamp('raw:1', 'raw-session', time.time())
-        sock.sendall(frozen(first, second))
+        sock.sendall(frozen(connectionRequest(),
+                            statusMessage('y', 'raw-session')))
         got = []
 
         def arrived():
@@ -247,6 +263,9 @@ class FakeTlsSocket(object):
     def __init__(self, *outcomes):
         self.outcomes = list(outcomes)
 
+    def getpeercert(self, binary_form=False):
+        return b'der' if binary_form else {}
+
     def do_handshake(self):
         out = self.outcomes.pop(0)
         if out is not None:
@@ -263,6 +282,9 @@ class RecordingBus(object):
     def __init__(self):
         self.new = []
         self.closed = []
+
+    def isServerCert(self, der):
+        return False
 
     def newSession(self, session):
         self.new.append(session)
@@ -460,3 +482,358 @@ def test_client_rejects_an_untrusted_or_misnamed_bus(tmp_path, certs, which,
     err, log = badBusClientError(tmp_path, certs, busTls)
     assert reason in str(err)
     assert reason in log
+
+
+# -- US-002: the client read path drains the SSL buffer ----------------------
+
+class FakeTlsBus(object):
+    """A TLS listener that accepts one client and writes `data` to it in a
+    single sendall, as a bus does when several messages are queued."""
+
+    def __init__(self, tls, data):
+        self._ctx = bustls.makeServerContext(tls)
+        self._data = data
+        self._done = threading.Event()
+        self._lsock = socket.socket()
+        self._lsock.bind(('127.0.0.1', 0))
+        self._lsock.listen(1)
+        self.port = self._lsock.getsockname()[1]
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self):
+        self._lsock.settimeout(DEADLINE)
+        try:
+            conn, _ = self._lsock.accept()
+            with self._ctx.wrap_socket(conn, server_side=True) as tconn:
+                tconn.sendall(self._data)
+                self._done.wait(DEADLINE)
+        except OSError:
+            pass
+        finally:
+            self._lsock.close()
+
+    def stop(self):
+        self._done.set()
+        self._thread.join(DEADLINE)
+
+
+def test_client_delivers_two_messages_that_arrive_in_one_record(certs):
+    """The second message is already decrypted in the SSL layer when the
+    first is read, so the socket never becomes readable again: the client's
+    read handler has to drain pending() itself."""
+    status = statusMessage('x', 'fake-session')
+    connected = nodemessages.ConnectedResponse()
+    connected.set('Test-127.0.0.1:1')
+    bus = FakeTlsBus(certs.tls(), frozen(connected, status))
+    c = busclient.MessageBusClient('127.0.0.1', bus.port, None, tls=certs.tls())
+    try:
+        c.connect()
+        got = []
+
+        def arrived():
+            c.poll()
+            got.extend(c.popMessages())
+            return any(isinstance(m, nodemessages.NodeStatus) for m in got)
+        assert waitFor(arrived)
+        assert isinstance(got[0], nodemessages.ConnectedResponse)
+    finally:
+        c.disconnect()
+        bus.stop()
+
+
+# -- US-003: sessions are bound to their certificate --------------------------
+
+def workerNode(name, nodeType=None):
+    node = nodetypes.WorkerNode(name, 'localhost', 1, [], [], 1,
+                                procutil.MachineInformation(), [], 1)
+    if nodeType:
+        node.nodeType = nodeType
+    return node
+
+
+def registerMessage(node):
+    m = nodemessages.RegisterNodeMessage()
+    m.set(node)
+    m.direct('/register')
+    m.stamp('raw:2', 'raw-session', time.time())
+    return m
+
+
+def rawSession(rb, tls, *msgs):
+    """Connect with the given certificate, send msgs, return the socket."""
+    sock = rawTlsSocket(rb, clientContext(tls.cert, tls.key, ca=tls.ca))
+    sock.sendall(frozen(*msgs))
+    return sock
+
+
+@pytest.fixture
+def busErrors(runningBus, monkeypatch):
+    """The error lines the bus logs. In this process the logger is shared
+    with the test's own clients, so the bus log file is not reliable once
+    one is connected."""
+    seen = []
+    real = runningBus.bus._logger.error
+
+    def error(msg, *args):
+        seen.append(msg % args if args else msg)
+        real(msg, *args)
+    monkeypatch.setattr(runningBus.bus._logger, 'error', error)
+    return seen
+
+
+def refusalLog(seen):
+    assert waitFor(lambda: any('certificate names' in e for e in seen))
+    return '\n'.join(seen)
+
+
+@pytest.fixture
+def registerWatcher(runningBus, certs):
+    """A server-side subscriber to /register, as the dispatcher is."""
+    c = busclient.MessageBusClient('127.0.0.1', runningBus.port, None,
+                                   sessionClass='RPC', tls=certs.tls(),
+                                   subscriptions=['/register'])
+    c.connect()
+    assert waitFor(lambda: (c.poll(), c.isRegistered())[1])
+    yield c
+    c.disconnect()
+
+
+def registered(watcher, *senders):
+    for c in senders:
+        c.poll()
+    watcher.poll()
+    return [m for m in watcher.popMessages()
+            if m.headers.messageType == 'REGISTER_NODE']
+
+
+@pytest.mark.parametrize('which,name', [
+    ('nodeTls', 'node-a'),            # the common name
+    ('nodeTls', 'node-a.example'),    # a DNS SAN
+    ('sanNodeTls', 'node-b2'),        # a DNS SAN that is not the CN
+    ('sanNodeTls', 'node-x'),         # the CN
+])
+def test_node_registering_under_its_certificate_name_is_accepted(
+        runningBus, certs, registerWatcher, which, name):
+    c = busclient.MessageBusClient('127.0.0.1', runningBus.port, None,
+                                   sessionClass='WORKER',
+                                   tls=getattr(certs, which)())
+    try:
+        c.connect()
+        assert waitFor(lambda: (c.poll(), c.isRegistered())[1])
+        c.sendMessage('/register', registerMessage(workerNode(name)))
+        got = []
+        assert waitFor(lambda: got.extend(registered(registerWatcher, c)) or got)
+        # the bus forwards the payload untouched
+        got[0].thawPayloadStream()
+        assert got[0].getNode().name == name
+        assert len(runningBus.sessions()) == 2
+    finally:
+        c.disconnect()
+
+
+@pytest.mark.parametrize('claimed', ['node-b', 'node-a.exampl', 'NODE-A', ''])
+def test_node_registering_under_another_name_is_refused(
+        runningBus, certs, registerWatcher, busErrors, claimed):
+    sock = rawSession(runningBus, certs.nodeTls(),
+                      connectionRequest('WORKER'),
+                      registerMessage(workerNode(claimed)))
+    assertRefused(sock)
+    log = refusalLog(busErrors)
+    assert repr(claimed) in log and "'node-a'" in log
+    assert registered(registerWatcher) == []
+    assert [s.getSessionClass() for s in runningBus.sessions()] == ['RPC']
+    assert runningBus.bus._pendingSessions == []
+    # it had registered as a worker; the slot is released like any other
+    assert runningBus.bus.getSession('WORKER-127.0.0.1:2') is None
+
+
+def test_node_cannot_register_under_a_server_node_type(
+        runningBus, certs, registerWatcher):
+    # the header is what the dispatcher filters on, the payload is what it
+    # trusts: they must agree
+    sock = rawSession(runningBus, certs.nodeTls(),
+                      connectionRequest('WORKER'),
+                      registerMessage(workerNode('node-a', 'DISPATCH')))
+    assertRefused(sock)
+    node = workerNode('node-a')
+    msg = registerMessage(node)
+    msg.headers.nodeType = 'CLIENT'
+    assertRefused(rawSession(runningBus, certs.nodeTls(),
+                             connectionRequest('WORKER'), msg))
+    assert registered(registerWatcher) == []
+
+
+def test_unparseable_registration_is_refused(runningBus, certs,
+                                              registerWatcher):
+    m = nodemessages.RegisterNodeMessage()
+    m.headers.nodeType = 'WORKER'
+    m.payload.setStream(io.BytesIO(b'not xml'), 7)
+    m.direct('/register')
+    m.stamp('raw:2', 'raw-session', time.time())
+    assertRefused(rawSession(runningBus, certs.nodeTls(),
+                             connectionRequest('WORKER'), m))
+    assert registered(registerWatcher) == []
+
+
+def test_cli_registration_needs_no_name(runningBus, certs, registerWatcher):
+    c = busclient.MessageBusClient('127.0.0.1', runningBus.port, None,
+                                   sessionClass='CLI', tls=certs.nodeTls())
+    try:
+        c.connect()
+        assert waitFor(lambda: (c.poll(), c.isRegistered())[1])
+        m = nodemessages.RegisterNodeMessage()
+        m.set(nodetypes.Client())
+        c.sendMessage('/register', m)
+        got = []
+        assert waitFor(lambda: got.extend(registered(registerWatcher, c)) or got)
+    finally:
+        c.disconnect()
+
+
+@pytest.mark.parametrize('sessionClass', ['DSP', 'SRV', 'RPC', 'BLD', '', 'TAP',
+                                          'worker'])
+def test_node_certificate_cannot_take_a_server_side_class(
+        runningBus, certs, busErrors, sessionClass):
+    sock = rawSession(runningBus, certs.nodeTls(),
+                      connectionRequest(sessionClass))
+    assertRefused(sock)
+    log = refusalLog(busErrors)
+    # an empty class is the admin's, logged under the name the bus gives it
+    assert repr(sessionClass or 'Anonymous') in log and "'node-a'" in log
+    assertNoSession(runningBus)
+
+
+@pytest.mark.parametrize('sessionClass', ['DSP', 'SRV', 'RPC', 'BLD', '',
+                                          'TAP', 'WORKER', 'CLI'])
+def test_server_certificate_may_take_any_class(runningBus, certs,
+                                               sessionClass):
+    c = busclient.MessageBusClient('127.0.0.1', runningBus.port, None,
+                                   sessionClass=sessionClass, tls=certs.tls())
+    try:
+        c.connect()
+        assert waitFor(lambda: (c.poll(), c.isRegistered())[1])
+        assert len(runningBus.sessions()) == 1
+    finally:
+        c.disconnect()
+
+
+def test_server_certificate_may_register_any_node_name(
+        runningBus, certs, registerWatcher):
+    # the functional harness runs every component on the one bus certificate
+    c = busclient.MessageBusClient('127.0.0.1', runningBus.port, None,
+                                   sessionClass='WORKER', tls=certs.tls())
+    try:
+        c.connect()
+        assert waitFor(lambda: (c.poll(), c.isRegistered())[1])
+        c.sendMessage('/register', registerMessage(workerNode('anything')))
+        got = []
+        assert waitFor(lambda: got.extend(registered(registerWatcher, c)) or got)
+    finally:
+        c.disconnect()
+
+
+def droppedDispatcher(runningBus, certs):
+    """Register a dispatcher session, drop it, return its session id."""
+    dsp = busclient.MessageBusClient('127.0.0.1', runningBus.port, None,
+                                     sessionClass='DSP', tls=certs.tls())
+    dsp.connect()
+    assert waitFor(lambda: (dsp.poll(), dsp.isRegistered())[1])
+    dspId = dsp.getSessionId()
+    dsp.disconnect()
+    assert waitFor(lambda: runningBus.bus.getSession(dspId) is None
+                   and dspId in runningBus.bus._sessions)
+    return dspId
+
+
+def test_node_certificate_cannot_take_over_a_dropped_dispatcher_session(
+        runningBus, certs):
+    dspId = droppedDispatcher(runningBus, certs)
+    sock = rawSession(runningBus, certs.nodeTls(),
+                      connectionRequest('WORKER', dspId))
+    try:
+        assert waitFor(lambda: len(runningBus.sessions()) == 1)
+        session = runningBus.sessions()[0]
+        assert session.getSessionId() != dspId
+        assert session.getSessionClass() == 'WORKER'
+        assert runningBus.bus.getSession(dspId) is None
+    finally:
+        sock.close()
+
+
+def test_the_owner_can_reconnect_to_its_session(runningBus, certs):
+    # the same certificate asks for the id again once the slot is free
+    dspId = droppedDispatcher(runningBus, certs)
+    sock = rawSession(runningBus, certs, connectionRequest('DSP', dspId))
+    try:
+        assert waitFor(lambda: [s.getSessionId() for s in
+                                runningBus.sessions()] == [dspId])
+    finally:
+        sock.close()
+
+
+def test_the_bus_stamps_the_sender_of_every_message(runningBus, certs,
+                                                    registerWatcher):
+    """A client cannot claim to be another session: the bus overwrites the
+    sessionId header with the session the message arrived on."""
+    sock = rawSession(runningBus, certs.nodeTls(),
+                      connectionRequest('WORKER'),
+                      registerMessage(workerNode('node-a')))
+    try:
+        got = []
+        assert waitFor(lambda: got.extend(registered(registerWatcher)) or got)
+        assert got[0].getSessionId().startswith('WORKER-')
+        assert got[0].getSessionId() != 'raw-session'
+    finally:
+        sock.close()
+
+
+# -- US-002: the command-line client -------------------------------------------
+
+class QuietListener(object):
+    def _primeOutput(self, jobId):
+        pass
+
+    def _serveLoopHook(self):
+        pass
+
+
+def clientCfg(tls=None):
+    cfg = buildcfg.BuildConfiguration(False)
+    if tls:
+        cfg.messageBusCert, cfg.messageBusKey = tls.cert, tls.key
+        cfg.messageBusCA = tls.ca
+    return cfg
+
+
+def test_event_receiver_connects_with_the_clients_bus_settings(
+        runningBus, certs):
+    cfg = clientCfg(certs.nodeTls())
+    receiver = rmakeclient.EventReceiver(7, '127.0.0.1', runningBus.port,
+                                         QuietListener(), cfg=cfg)
+    try:
+        assert [s.getSessionClass() for s in runningBus.sessions()] == ['CLI']
+    finally:
+        receiver.disconnect()
+
+
+@pytest.mark.parametrize('setting', SETTINGS)
+def test_event_receiver_without_a_bus_setting_names_it(certs, setting):
+    cfg = clientCfg(certs.tls())
+    cfg[setting] = None
+    with pytest.raises(errors.RmakeError) as exc:
+        rmakeclient.EventReceiver(7, '127.0.0.1', 1, QuietListener(), cfg=cfg)
+    assert '%s is not set' % setting in str(exc.value)
+
+
+def test_event_receiver_and_listen_to_events_require_cfg():
+    with pytest.raises(TypeError):
+        rmakeclient.EventReceiver(7, '127.0.0.1', 1, QuietListener())
+    with pytest.raises(TypeError):
+        rmakeclient.rMakeClient.listenToEvents(None, 'uri', 7, None)
+
+
+def test_bus_settings_do_not_cross_the_bus_in_a_job_config(certs):
+    cfg = clientCfg(certs.nodeTls())
+    frozen_ = buildcfg.SanitizedBuildConfiguration.__freeze__(cfg)
+    assert not [k for k in frozen_ if k.startswith('messageBus')]

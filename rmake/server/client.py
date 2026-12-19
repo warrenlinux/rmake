@@ -327,12 +327,17 @@ class rMakeClient(object):
         return MessageBusInfo(**rv)
 
     def listenToEvents(self, uri, jobId, listener, showTroveDetails=False,
-            serve=True):
+            serve=True, *, cfg):
+        """
+        @param cfg: the client's configuration; its messageBusCert,
+        messageBusKey and messageBusCA settings are how the client
+        authenticates to the message bus.
+        """
         info = self.getMessageBusInfo()
         if not info:
             raise RmakeError("Can't subscribe to old, non-multinode server. "
                     "Upgrade to 2.2 or later.")
-        receiver = EventReceiver(jobId, info.host, info.port, listener)
+        receiver = EventReceiver(jobId, info.host, info.port, listener, cfg=cfg)
         receiver.connect()
         if serve:
             receiver.serve_forever()
@@ -341,10 +346,11 @@ class rMakeClient(object):
 
 class EventReceiver(nodeclient.NodeClient):
     sessionClass = 'CLI'
-    def __init__(self, jobId, messageBusHost, messageBusPort, listener):
+    def __init__(self, jobId, messageBusHost, messageBusPort, listener, *,
+                 cfg):
         node = nodetypes.Client()
         nodeclient.NodeClient.__init__(self, messageBusHost, messageBusPort,
-                                       None, listener, node,
+                                       cfg, listener, node,
                                        logMessages=False)
         self.bus.logger.setQuietMode()
         self.bus.connect()

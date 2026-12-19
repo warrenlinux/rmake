@@ -290,6 +290,7 @@ class RmakeHelper(rephelp.RepositoryHelper, PluginTest):
 
         buildCfg = buildcfg.BuildConfiguration(False, self.rootDir)
         buildCfg.strictMode = False
+        bustlshelp.configureBusTls(buildCfg)
         buildCfg.defaultBuildReqs = []
         buildCfg.resolveTroves = []
         buildCfg.useConaryConfig(self.cfg)
@@ -696,7 +697,8 @@ class RmakeHelper(rephelp.RepositoryHelper, PluginTest):
         m = self.discardOutput(monitor.monitorJob, client, jobId, 
                                showTroveDetails=showTroveLogs,
                                showBuildLogs=showBuildLogs,
-                               serve=False, uri=monitorUri)
+                               serve=False, uri=monitorUri,
+                               cfg=self.buildCfg)
         if jobId:
             self.discardOutput(m.subscribe, jobId)
         return m

@@ -38,7 +38,7 @@ def _getUri(client):
 
 def monitorJob(client, jobId, showTroveDetails=False, showBuildLogs=False,
                exitOnFinish=None, uri=None, serve=True, out=None,
-               displayClass=None):
+               displayClass=None, *, cfg):
     if not uri:
         uri, tmpPath = _getUri(client)
     else:
@@ -51,14 +51,14 @@ def monitorJob(client, jobId, showTroveDetails=False, showBuildLogs=False,
                                exitOnFinish=exitOnFinish)
         try:
             return client.listenToEvents(uri, jobId, display,
-                    showTroveDetails=showTroveDetails, serve=serve)
+                    showTroveDetails=showTroveDetails, serve=serve, cfg=cfg)
         finally:
             display.close()
     finally:
         if serve and tmpPath:
             os.remove(tmpPath)
 
-def waitForJob(client, jobId, uri=None, serve=True):
+def waitForJob(client, jobId, uri=None, serve=True, *, cfg):
     if not uri:
         uri, tmpPath = _getUri(client)
     else:
@@ -66,7 +66,8 @@ def waitForJob(client, jobId, uri=None, serve=True):
     try:
         display = SilentDisplay(client)
         display._primeOutput(jobId)
-        return client.listenToEvents(uri, jobId, display, serve=serve)
+        return client.listenToEvents(uri, jobId, display, serve=serve,
+                                     cfg=cfg)
     finally:
         if tmpPath:
             os.remove(tmpPath)
