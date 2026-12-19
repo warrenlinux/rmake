@@ -1,0 +1,27 @@
+#!/usr/bin/python3
+#
+# Make the CA and the certificates of the rMake message bus (see
+# docs/message-bus-tls.md).  The work is in rmake/lib/buscerts.py.
+#
+#   rmake-bus-certs ca DIR [--force]
+#   rmake-bus-certs server DIR [--no-default-names] [NAME...]
+#   rmake-bus-certs node DIR NAME
+#   rmake-bus-certs client DIR NAME
+#   rmake-bus-certs key-pattern DIR OUTFILE
+
+import os
+import sys
+
+if 'CONARY_PATH' in os.environ:
+    sys.path.insert(0, os.environ['CONARY_PATH'])
+if 'RMAKE_PATH' in os.environ:
+    sys.path.insert(0, os.environ['RMAKE_PATH'])
+# run from a checkout: the package is next to commands/
+_top = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+if os.path.exists(os.path.join(_top, 'rmake', 'lib', 'buscerts.py')):
+    sys.path.append(_top)
+
+from rmake.lib import buscerts
+
+if __name__ == "__main__":
+    sys.exit(buscerts.main(sys.argv[1:]))

@@ -30,7 +30,8 @@ sbin_files = \
 	rmake-messagebus \
 	rmake-server \
 	rmake-node \
-	gencert-rmake
+	gencert-rmake \
+	rmake-bus-certs
 
 extra_dist = Makefile rmake-wrapper chroothelper.c chroothelper.h.in gen-cert.sh
 

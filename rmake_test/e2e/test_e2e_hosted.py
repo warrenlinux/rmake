@@ -119,6 +119,8 @@ def test_wrong_ca_fails_with_a_certificate_error(driverOutput):
 @pytest.mark.timeout(3600)
 @pytest.mark.parametrize('where', ['argv', 'logs', 'db', 'bus', 'rpc'])
 def test_password_does_not_leak(driverOutput, where):
+    # the same scanners count the bus private keys: their pattern is part of
+    # the password pattern file (see test_bus_keys_are_part_of_the_scan)
     assert _markers(driverOutput[1]).get('leak-' + where) == '0', _tail(driverOutput)
 
 
@@ -157,3 +159,16 @@ def test_node_registers_builds_and_the_bus_is_loopback(driverOutput):
     assert m.get('node-name') == 'e2e-node', _tail(driverOutput)
     assert m.get('node-build') == 'e2e-node', _tail(driverOutput)
     assert m.get('bus-bind', '').startswith('127.0.0.1:50900'), _tail(driverOutput)
+
+
+@pytest.mark.timeout(3600)
+def test_bus_keys_are_part_of_the_scan(driverOutput):
+    """The scan pattern finds each of the four bus keys (CA, server, node,
+    client) where they lie, so the zero in every leak-* marker covers key
+    material as well; the driver dies before it starts rMake otherwise."""
+    assert _markers(driverOutput[1]).get('buskey-control') == '4', _tail(driverOutput)
+
+
+@pytest.mark.timeout(3600)
+def test_bus_speaks_tls_only(driverOutput):
+    assert _markers(driverOutput[1]).get('bus-tls') == 'refused-plain', _tail(driverOutput)

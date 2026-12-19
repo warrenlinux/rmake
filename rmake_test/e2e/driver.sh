@@ -21,6 +21,12 @@
 # container's /tmp and are removed at exit.  Exit status 77: the hosted
 # repository, or its files, are not there.
 #
+# The message bus needs mutual TLS: every run makes a throwaway CA and the
+# certificates (rmake-bus-certs, rmake/lib/buscerts.py) in $SCRATCH/buscerts:
+# the server certificate for rmake-server and the bus tap, a node certificate
+# named like the node, and a client certificate for rmakerc.  Hosted mode
+# also scans for the bus private keys, like for the repository password.
+#
 # Needs root and CAP_SYS_ADMIN (chroothelper unshares and mounts).  All state is
 # under $E2E_STATE (default /build/rmake-e2e, the container's named volume) except
 # the rMake server's own directories, which stay in the container.  Warren's
@@ -220,6 +226,24 @@ cp -R /src/config/arch /src/config/use /src/config/components /src/config/site /
 cp /src/config/macros /etc/conary/macros
 find /etc/conary -name Makefile -delete
 
+# The bus certificates: a CA of this run, in a private directory of its own
+# (not below an rMake directory the leak scan reads).  The server and the node
+# drop to the rmake user before they read their keys, so those files and the
+# directory belong to rmake; the CA key and the client key stay root's.
+BUS=$SCRATCH/buscerts
+bus_certs() { python3 "$RMAKE_SRC/commands/rmake-bus-certs" "$@" >/dev/null; }
+bus_certs ca "$BUS" || die "cannot make the bus CA"
+bus_certs server "$BUS" || die "cannot make the bus server certificate"
+bus_certs node "$BUS" "$NODE_NAME" || die "cannot make the bus node certificate"
+bus_certs client "$BUS" cli || die "cannot make the bus client certificate"
+chown rmake:rmake "$BUS" "$BUS/ca.crt" "$BUS/server.crt" "$BUS/server.key" "$BUS/$NODE_NAME.crt" "$BUS/$NODE_NAME.key"
+# bus_settings FILE NAME: the three bus settings of a configuration file, as
+# paths of the certificate NAME (server, the node's name, cli)
+bus_settings() {
+    printf 'messageBusCert      %s\nmessageBusKey       %s\nmessageBusCA        %s\n' \
+        "$BUS/$2.crt" "$BUS/$2.key" "$BUS/ca.crt" >> "$1"
+}
+
 # The client and server configuration.  The repository password goes into
 # 0600 files, written with builtins only: never into argv, never echoed.
 umask 077
@@ -229,6 +253,11 @@ if [ "$E2E_REPO" = hosted ]; then
     # one-line pattern file for grep -f, trailing newline stripped (an empty
     # line would match everything)
     printf '%s\n' "$PW" > "$SCRATCH/pattern"
+    # and the base64 lines of every bus private key (a zero from an empty
+    # pattern would prove nothing: rmake-bus-certs fails without key lines)
+    python3 "$RMAKE_SRC/commands/rmake-bus-certs" key-pattern "$BUS" "$SCRATCH/keypattern" >/dev/null ||
+        die "no bus key pattern"
+    cat "$SCRATCH/keypattern" >> "$SCRATCH/pattern"
     # write_client_rc CA: the rMake client config
     write_client_rc() {
         cat > "$SCRATCH/rmakerc" <<RC
@@ -249,6 +278,7 @@ name                rMake End To End
 contact             e2e@example.invalid
 RC
         printf 'user                localhost admin %s\n' "$PW" >> "$SCRATCH/rmakerc"
+        bus_settings "$SCRATCH/rmakerc" cli
     }
     # write_server_rc CA: the static settings plus the CA the proxy trusts and
     # the repository user
@@ -256,6 +286,7 @@ RC
         printf 'includeConfigFile   %s\n' "$E2E/serverrc-hosted" > "$SCRATCH/serverrc"
         printf 'trustedCerts        %s\n' "$1" >> "$SCRATCH/serverrc"
         printf 'reposUser           localhost admin %s\n' "$PW" >> "$SCRATCH/serverrc"
+        bus_settings "$SCRATCH/serverrc" server
     }
     write_client_rc "$CA"
     write_server_rc "$CA"
@@ -276,11 +307,13 @@ flavor              is: $REPO_ARCH
 name                rMake End To End
 contact             e2e@example.invalid
 RC
+    bus_settings "$SCRATCH/rmakerc" cli
     # the job database keeps no credentials: the server supplies the
     # repository user to the builds (reposUser), the client's own is for
     # its own use
     printf 'includeConfigFile   %s\n' "$E2E/serverrc" > "$SCRATCH/serverrc"
     printf 'reposUser           localhost %s %s\n' "$REPO_USER" "$(<"$BOOT/etc/password")" >> "$SCRATCH/serverrc"
+    bus_settings "$SCRATCH/serverrc" server
     SERVER_RC=$SCRATCH/serverrc
 fi
 umask 022
@@ -304,6 +337,7 @@ write_node_rc() {
     (
         umask 077
         printf 'includeConfigFile   %s\n' "$E2E/noderc" > "$SCRATCH/noderc"
+        bus_settings "$SCRATCH/noderc" "$NODE_NAME"
         printf 'reposUser           rmake-e2e rmake %s\n' "$(</srv/rmake/repos/password)" >> "$SCRATCH/noderc"
         if [ "$E2E_REPO" = hosted ]; then
             printf 'reposUser           localhost admin %s\n' "$PW" >> "$SCRATCH/noderc"
@@ -339,13 +373,13 @@ start_rmake() {
     [ -s /srv/rmake/repos/password ] || die "the internal repository has no password file"
     write_node_rc
     if [ "$E2E_REPO" = hosted ]; then
-        # An ordinary bus session that listens on the command channel: the
-        # bus does not authenticate, so this is what any local process can do.
-        # It records what the dispatcher sends to the nodes, to scan for the
-        # password.
+        # A bus session that listens on the command channel (a TAP session,
+        # which only the server certificate may open).  It records what the
+        # dispatcher sends to the nodes, to scan for the password.
         rm -f "$SCRATCH/bus.ready"
         setsid python3 "$E2E/bustap.py" 127.0.0.1 "$BUS_PORT" "$SCRATCH/bus.raw" \
-            "$SCRATCH/bus.ready" >> "$SCRATCH/bustap.out" 2>&1 </dev/null &
+            "$SCRATCH/bus.ready" "$BUS/server.crt" "$BUS/server.key" "$BUS/ca.crt" \
+            >> "$SCRATCH/bustap.out" 2>&1 </dev/null &
         TAP_PID=$!
         for _ in $(seq 60); do [ -e "$SCRATCH/bus.ready" ] && break; sleep 0.5; done
         [ -e "$SCRATCH/bus.ready" ] || { cat "$SCRATCH/bustap.out" >&2; die "the bus tap did not connect"; }
@@ -369,6 +403,44 @@ start_rmake() {
         cat "$SCRATCH/nodes.out" >&2; die "node $NODE_NAME is not in rmake list nodes"; }
     say node-name "$NODE_NAME"
     check_bus_bind
+    check_bus_tls
+}
+
+# check_bus_tls: the bus speaks TLS and nothing else.  A plain connection gets
+# no reply and is closed, and the bus logs the refused handshake.  (The node
+# and the client registering at all is the other half: there is no plaintext
+# mode for them to use.)
+check_bus_tls() {
+    local out before
+    # count earlier refusals so only one caused by this probe counts
+    before=$(grep -c 'TLS handshake refused from 127.0.0.1' /var/log/rmake/messagebus.log || true)
+    out=$(python3 - "$BUS_PORT" <<'PY'
+import socket, sys
+s = socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=10)
+s.sendall(b'GET / HTTP/1.0\r\n\r\n')
+data = b''
+try:
+    while True:
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+except (ConnectionError, socket.timeout) as err:
+    print('closed' if isinstance(err, ConnectionError) else 'hung')
+else:
+    # a TLS alert (record type 21) is the bus refusing, not a reply
+    print('replied' if data and data[0] != 21 else 'closed')
+PY
+)
+    [ "$out" = closed ] || die "a plain connection to the message bus was not refused cleanly ($out)"
+    local n=
+    for _ in $(seq 20); do
+        n=$(grep -c 'TLS handshake refused from 127.0.0.1' /var/log/rmake/messagebus.log || true)
+        [ "${n:-0}" -gt "${before:-0}" ] && break
+        sleep 0.5
+    done
+    [ "${n:-0}" -gt "${before:-0}" ] || die "messagebus.log has no refused handshake for the plain connection"
+    say bus-tls "refused-plain"
 }
 
 # check_bus_bind: the message bus listens on 127.0.0.1 and nowhere else
@@ -459,6 +531,17 @@ con.commit()
     wait "$ctl" 2>/dev/null || true
     grep -qF -f "$SCRATCH/pattern" "$SCRATCH/rmakerc" ||
         die "scanner control: the password pattern does not match the client config"
+    # the key pattern must find every bus private key where it lies (the
+    # argv and database scanners keep their canaries: no key material is
+    # ever planted in a process or a database)
+    local k nk=0
+    for k in "$BUS"/*.key; do
+        scan_files "$SCRATCH/pattern" "$BUS" | grep -qxF "$k" ||
+            die "scanner control: the pattern does not find the bus key $k"
+        nk=$((nk + 1))
+    done
+    [ "$nk" -ge 3 ] || die "scanner control: only $nk bus keys"
+    say buskey-control "$nk"
     # argv sampler: names and pids only, never the matching line
     : > "$SCRATCH/argv.hits"
     cat > "$SCRATCH/sampler.sh" <<'SH'

@@ -121,3 +121,12 @@ def test_node_loss_fails_the_job_and_the_server_survives(driverOutput):
     m = _markers(driverOutput[1])
     assert 'e2e-node' in m.get('node-loss-failure', ''), driverOutput[1][-6000:]
     assert m.get('node-loss') == 'ok', driverOutput[1][-6000:]
+
+
+@pytest.mark.timeout(3600)
+def test_message_bus_speaks_tls_only(driverOutput):
+    """A plain TCP connection to the bus gets no plaintext reply and the bus
+    logs the refused handshake; the node registered with its certificate."""
+    m = _markers(driverOutput[1])
+    assert m.get('bus-tls') == 'refused-plain', driverOutput[1][-6000:]
+    assert m.get('node-name') == 'e2e-node', driverOutput[1][-6000:]

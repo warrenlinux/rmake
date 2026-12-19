@@ -1,17 +1,17 @@
 """
 Throwaway certificates for the message bus tests.
 
-Everything is generated at test time with the openssl command line into a
-private temporary directory (mode 0700, keys 0600) that is removed at exit.
-Key files are only ever passed to openssl by path. Nothing here is committed
+Everything is generated at test time with rmake.lib.buscerts (the openssl
+command line) into a private temporary directory (mode 0700, keys 0600) that
+is removed at exit.  Key files are only ever passed to openssl by path. Nothing here is committed
 and nothing is a real credential.
 """
 import atexit
 import os
 import shutil
-import subprocess
 import tempfile
 
+from rmake.lib import buscerts
 from rmake.messagebus import bustls
 
 # every name the tests use to reach a bus: nodes get 127.0.0.1, local
@@ -21,45 +21,17 @@ _SAN = 'DNS:localhost,IP:127.0.0.1,IP:::1'
 _cache = None
 
 
-def _run(*args):
-    r = subprocess.run(['openssl'] + list(args), stdin=subprocess.DEVNULL,
-                       capture_output=True, text=True)
-    if r.returncode:
-        raise RuntimeError('openssl %s failed: %s' % (args[0], r.stderr))
-
-
 def _makeCa(d, name):
     key = os.path.join(d, name + '-ca.key')
     cert = os.path.join(d, name + '-ca.pem')
-    _run('req', '-x509', '-newkey', 'ec', '-pkeyopt',
-         'ec_paramgen_curve:prime256v1', '-nodes', '-keyout', key,
-         '-out', cert, '-subj', '/CN=rmake test %s CA' % name, '-days', '2',
-         '-config', '/dev/null', '-addext',
-         'basicConstraints=critical,CA:TRUE', '-addext',
-         'keyUsage=critical,keyCertSign,cRLSign', '-addext',
-         'subjectKeyIdentifier=hash')
-    os.chmod(key, 0o600)
+    buscerts.makeCa(cert, key, 'rmake test %s CA' % name, days=2)
     return cert, key
 
 
 def _makeLeaf(d, name, caCert, caKey, san):
     key = os.path.join(d, name + '.key')
-    csr = os.path.join(d, name + '.csr')
     cert = os.path.join(d, name + '.pem')
-    ext = os.path.join(d, name + '.ext')
-    with open(ext, 'w') as f:
-        f.write('basicConstraints = critical,CA:FALSE\n'
-                'keyUsage = critical,digitalSignature\n'
-                'extendedKeyUsage = serverAuth,clientAuth\n'
-                'subjectKeyIdentifier = hash\n'
-                'authorityKeyIdentifier = keyid\n'
-                'subjectAltName = %s\n' % san)
-    _run('req', '-new', '-newkey', 'ec', '-pkeyopt',
-         'ec_paramgen_curve:prime256v1', '-nodes', '-keyout', key,
-         '-out', csr, '-subj', '/CN=%s' % name, '-config', '/dev/null')
-    os.chmod(key, 0o600)
-    _run('x509', '-req', '-in', csr, '-CA', caCert, '-CAkey', caKey,
-         '-CAcreateserial', '-out', cert, '-days', '2', '-extfile', ext)
+    buscerts.makeLeaf(cert, key, caCert, caKey, name, san, days=2)
     return cert, key
 
 
