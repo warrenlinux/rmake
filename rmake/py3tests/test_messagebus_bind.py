@@ -2,19 +2,25 @@
 from rmake.multinode.server import messagebus
 from rmake.server import daemon
 from rmake.server import servercfg
+from rmake_test import bustlshelp
 
 
 class FakeBus:
     """Stands in for MessageBus: records its arguments, binds nothing."""
     built = []
 
-    def __init__(self, host, port, logPath, messagePath=None):
+    def __init__(self, host, port, logPath, messagePath=None, *, tls):
         self.host = host
         self.closed = False
         FakeBus.built.append(self)
 
     def _close(self):
         self.closed = True
+
+
+def _tlsArgs():
+    certs = bustlshelp.getBusCerts()
+    return ['--cert', certs.cert, '--key', certs.key, '--ca', certs.ca]
 
 
 def _installFake(monkeypatch):
@@ -28,6 +34,7 @@ def test_daemon_passes_loopback_to_messagebus(tmp_path, monkeypatch):
     cfg = servercfg.rMakeConfiguration(False)
     cfg.logDir = str(tmp_path)
     cfg.messageBusHost = None
+    bustlshelp.configureBusTls(cfg)
     proc = daemon.RmakeServerProc.__new__(daemon.RmakeServerProc)
     proc.cfg = cfg
     # a truthy pid takes the parent branch; the real _fork would fork
@@ -45,7 +52,7 @@ def test_standalone_bind_default_is_loopback(tmp_path, monkeypatch):
     built = _installFake(monkeypatch)
     monkeypatch.setattr(messagebus, 'daemonize', lambda: False)
 
-    rc = messagebus.main(['-l', str(tmp_path / 'bus.log')])
+    rc = messagebus.main(['-l', str(tmp_path / 'bus.log')] + _tlsArgs())
 
     assert rc == 0
     assert [b.host for b in built] == ['127.0.0.1']
@@ -55,6 +62,7 @@ def test_standalone_bind_option_is_honoured(tmp_path, monkeypatch):
     built = _installFake(monkeypatch)
     monkeypatch.setattr(messagebus, 'daemonize', lambda: False)
 
-    messagebus.main(['-b', '10.0.0.1', '-l', str(tmp_path / 'bus.log')])
+    messagebus.main(['-b', '10.0.0.1', '-l', str(tmp_path / 'bus.log')]
+                    + _tlsArgs())
 
     assert [b.host for b in built] == ['10.0.0.1']

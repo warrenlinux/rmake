@@ -1,6 +1,7 @@
 """Server start-up pieces that Python 3 broke or that assumed a proxy."""
 from rmake.server import daemon
 from rmake.server import servercfg
+from rmake_test import bustlshelp
 
 
 def test_slot_count_without_nodes(jobDb):
@@ -40,7 +41,8 @@ def test_messagebus_idle_wait_is_bounded(tmp_path):
     to be short or SIGTERM would go unnoticed until a message arrived."""
     import time
     from rmake.multinode.server import messagebus
-    bus = messagebus.MessageBus('127.0.0.1', 0, str(tmp_path / 'bus.log'))
+    bus = messagebus.MessageBus('127.0.0.1', 0, str(tmp_path / 'bus.log'),
+                               tls=bustlshelp.busTls())
     try:
         start = time.time()
         bus.handleRequestIfReady()
@@ -54,7 +56,8 @@ def test_messagebus_binds_the_given_host_only(tmp_path):
     interface, and an IPv4 address gets an IPv4 socket."""
     import socket
     from rmake.multinode.server import messagebus
-    bus = messagebus.MessageBus('127.0.0.1', 0, str(tmp_path / 'bus.log'))
+    bus = messagebus.MessageBus('127.0.0.1', 0, str(tmp_path / 'bus.log'),
+                               tls=bustlshelp.busTls())
     try:
         sock = bus._server.socket
         assert sock.family == socket.AF_INET
@@ -67,7 +70,8 @@ def test_messagebus_ipv6_host_gets_an_ipv6_socket(tmp_path):
     import socket
     from rmake.multinode.server import messagebus
     try:
-        bus = messagebus.MessageBus('::1', 0, str(tmp_path / 'bus.log'))
+        bus = messagebus.MessageBus('::1', 0, str(tmp_path / 'bus.log'),
+                               tls=bustlshelp.busTls())
     except OSError:
         import pytest
         pytest.skip('no IPv6 loopback')

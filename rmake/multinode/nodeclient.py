@@ -20,6 +20,7 @@ import socket
 from rmake.lib import apirpc
 
 from rmake.messagebus import busclient
+from rmake.messagebus import bustls
 from rmake.multinode import messages
 
 
@@ -53,6 +54,7 @@ class NodeClient(apirpc.ApiServer):
                                               messageLogPath=messageLogPath,
                                               subscriptions=self.subscriptions,
                                               name=self.name,
+                                              tls=bustls.BusTls.fromConfig(cfg),
                                               )
         apirpc.ApiServer.__init__(self, self.bus.logger)
 

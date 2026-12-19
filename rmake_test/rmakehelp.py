@@ -62,6 +62,7 @@ from rmake.server import daemon
 from rmake.server import repos
 from rmake.server import server
 from rmake.server import servercfg
+from rmake_test import bustlshelp
 from rmake_test import mockrbuilder
 from rmake_test import rephelp_old as rephelp
 from rmake_test import resources
@@ -263,6 +264,8 @@ class RmakeHelper(rephelp.RepositoryHelper, PluginTest):
         cfg.lockDir = self.cfg.root + cfg.lockDir
 
         cfg.setServerName('rmakehost')
+        # throwaway certificates for the message bus's mutual TLS
+        bustlshelp.configureBusTls(cfg)
         # the proxy fronts the test repositories, which listen on local ports
         cfg.proxyAllowedUpstreams = ['localhost:*', '127.0.0.1:*']
 
@@ -542,7 +545,8 @@ class RmakeHelper(rephelp.RepositoryHelper, PluginTest):
                 util.mkdirChain(logDir + '/messages')
                 mb = messagebus.MessageBus('::', port,
                             logDir + '/standalone_messagebus',
-                            logDir + '/messages/standalone_messagebus')
+                            logDir + '/messages/standalone_messagebus',
+                            tls=bustlshelp.busTls())
                 mb.serve_forever()
                 os._exit(0)
             except Exception as err:
@@ -555,7 +559,7 @@ class RmakeHelper(rephelp.RepositoryHelper, PluginTest):
         from rmake.messagebus import busclient
         from rmake.multinode import admin
         b = busclient.MessageBusClient('localhost', messageBusPort, None,
-                connectionTimeout=10)
+                connectionTimeout=10, tls=bustlshelp.busTls())
         b.logger.setQuietMode()
         adminClient =  admin.MessageBusAdminClient(b)
         return adminClient
@@ -858,7 +862,8 @@ class RmakeHelper(rephelp.RepositoryHelper, PluginTest):
 
             def __init__(self, port):
                 subscriber.StatusSubscriber.__init__(self, None, None)
-                bus = busclient.MessageBusClient('localhost', port, self)
+                bus = busclient.MessageBusClient('localhost', port, self,
+                                                 tls=bustlshelp.busTls())
                 bus.subscribe('/event')
                 bus.connect()
                 self._troveBuilding = {}

@@ -49,6 +49,7 @@ from rmake.lib.daemon import daemonize, setDebugHook
 from rmake.messagebus import logger
 from rmake.messagebus import messageprocessor
 from rmake.messagebus import messages
+from rmake.messagebus import bustls
 from rmake.messagebus import rpclib
 from rmake.messagebus.busclient import ConnectionClosed
 
@@ -63,8 +64,12 @@ class MessageBus(apirpc.ApiServer):
             host - host to listen for connections at, an IPv4 or IPv6 address (rMake's own bus: 127.0.0.1)
             port - port to listen to connections at.  If 0, will be an open
                    port assigned by operating system.
+            tls - bustls.BusTls: every connection must complete a mutual TLS
+                  handshake with a certificate from the bus CA before it
+                  can register.  Required; there is no plaintext mode.
     """
-    def __init__(self, host, port, logPath, messagePath=None):
+    def __init__(self, host, port, logPath, messagePath=None, *, tls):
+        sslContext = bustls.makeServerContext(tls)
         l = logger.MessageBusLogger('messagebus', logPath)
         apirpc.ApiServer.__init__(self, l)
         self._map = {}
@@ -78,7 +83,8 @@ class MessageBus(apirpc.ApiServer):
         # instantiating this class stores this connection handler in self._map.
         # (ala asyncore)
         self._server = MessageBusListener(self, host, port, logger=self._logger,
-                                          map=self._map)
+                                          map=self._map,
+                                          sslContext=sslContext)
         self._subscribers = SubscriptionManager()
         self._dispatcher = MessageBusDispatcher(self)
 
@@ -239,9 +245,13 @@ class MessageBus(apirpc.ApiServer):
             raise ConnectionClosed
 
 
-class SessionManager(asyncore.dispatcher):
+class SessionManager(bustls.NonBlockingTlsMixin, asyncore.dispatcher):
     """
         SessionManager - manages one connection to the message bus.
+
+        The socket is a non-blocking SSLSocket whose handshake has not been
+        done: it is driven from the read and write handlers, and the session
+        is not known to the bus until it completes.
     """
     def __init__(self, messageBus, sock, client_address, map, logger):
         self.messageProcessor = messageprocessor.MessageProcessor()
@@ -256,6 +266,8 @@ class SessionManager(asyncore.dispatcher):
         self.sessionId = None
         self.sessionClass = None
         self._map = map
+        self._handshaking = True
+        self._announced = False
 
 
     def setSessionClass(self, sessionClass):
@@ -282,8 +294,18 @@ class SessionManager(asyncore.dispatcher):
     def isRegistered(self):
         return self.sessionId
 
+    def handshakeFailed(self, err):
+        self.logger.error('TLS handshake refused from %s:%s: %s'
+                          % (self.hostname, self.port, err))
+        raise ConnectionClosed
+
+    def handshakeDone(self):
+        self._announced = True
+        self.messageBus.newSession(self)
+
     def close(self):
-        self.messageBus.closeSession(self)
+        if self._announced:
+            self.messageBus.closeSession(self)
         # Copied from python2.6's asyncore
         self.connected = False
         self.accepting = False
@@ -295,6 +317,16 @@ class SessionManager(asyncore.dispatcher):
                 raise
 
     def handle_read(self):
+        if not self.handshakeReady():
+            return
+        while True:
+            self._readOne()
+            # Decrypted bytes already buffered in the SSL layer do not make
+            # the socket readable again, so drain them now.
+            if not self.tlsPending():
+                break
+
+    def _readOne(self):
         try:
             m = self.messageProcessor.processData(self.recv, self.bufferSize)
         except errors.uncatchableExceptions:
@@ -340,17 +372,13 @@ class SessionManager(asyncore.dispatcher):
     def getQueuedMessages(self):
         return self.messageProcessor.getQueuedMessages()
 
-    def writable(self):
-        """
-            Asyncore checks this to see if it should call handle_write.
-            Only do so if we have data to sent to this node.
-        """
-        return self.messageProcessor.hasData()
-
     def handle_write(self):
         """
             Actually send the response.
         """
+        if self._handshaking:
+            self.doHandshake()
+            return
         try:
             self.messageProcessor.sendData(self)
         except socket.error as err:
@@ -416,9 +444,11 @@ class MessageBusListener(asyncore.dispatcher):
 
     fd_limit = 65536
 
-    def __init__(self, messageBus, host, port, logger, map=None):
+    def __init__(self, messageBus, host, port, logger, map=None, *,
+                 sslContext):
         self.messageBus = messageBus
         self.logger = logger
+        self.sslContext = sslContext
         asyncore.dispatcher.__init__(self, None, map)
         self._set_rlimit()
         # the address decides the family: an IPv6 socket for a host with ':'
@@ -457,10 +487,13 @@ class MessageBusListener(asyncore.dispatcher):
                 return
 
         try:
+            # the handshake is done by the session once the socket moves;
+            # the bus does not hear of it until that succeeds
+            csock = self.sslContext.wrap_socket(
+                csock, server_side=True, do_handshake_on_connect=False)
             c = SessionManager(self.messageBus, csock, caddr, self._map,
                                self.logger)
             c.connect()
-            self.messageBus.newSession(c)
         except errors.uncatchableExceptions:
             raise
         except ConnectionClosed:
@@ -516,14 +549,21 @@ def main(args):
     parser.add_option('-P', '--pid-file')
     parser.add_option('-l', '--log-file')
     parser.add_option('-m', '--log-messages')
+    parser.add_option('--cert', help="Certificate the bus presents")
+    parser.add_option('--key', help="Private key for --cert")
+    parser.add_option('--ca', help="CA that signs every accepted certificate")
     options, args = parser.parse_args(args)
     if args:
         parser.error("No arguments expected")
     if not options.log_file:
         parser.error("You must specify a log file")
+    for opt in ('cert', 'key', 'ca'):
+        if not getattr(options, opt):
+            parser.error("You must specify --%s" % opt)
 
     bus = MessageBus(options.bind, int(options.port),
-            options.log_file, options.log_messages)
+            options.log_file, options.log_messages,
+            tls=bustls.BusTls(options.cert, options.key, options.ca))
 
     pidFile = None
     if options.pid_file:

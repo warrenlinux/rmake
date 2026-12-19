@@ -26,9 +26,11 @@ import fcntl
 import logging
 import os
 import socket
+import ssl
 import sys
 import time
 
+from rmake.messagebus import bustls
 from rmake.messagebus import logger
 from rmake.messagebus import messages
 from rmake.messagebus import messageprocessor
@@ -68,7 +70,7 @@ class MessageBusClient(object):
     def __init__(self, host, port, dispatcher, sessionClass='',
                  logPath=None, messageLogPath=None,
                  connectionTimeout=0, subscriptions=None,
-                 name=None,
+                 name=None, *, tls,
                  ):
         self.logger = MessageBusClientLogger(name=name, logPath=logPath)
         self.dispatcher = dispatcher
@@ -77,7 +79,7 @@ class MessageBusClient(object):
         self.session = _SessionClient(host, port, self._messageReceived,
                                       self.logger, sessionClass=sessionClass,
                                       connectionTimeout=connectionTimeout,
-                                      subscriptions=subscriptions)
+                                      subscriptions=subscriptions, tls=tls)
         self.callbacks = {}
         self.messages = []
 
@@ -193,10 +195,15 @@ class MessageBusClient(object):
         return self.messages
 
 
-class _SessionClient(asyncore.dispatcher):
+class _SessionClient(bustls.NonBlockingTlsMixin, asyncore.dispatcher):
+
+    # bound on the blocking connect and TLS handshake, in seconds
+    handshakeTimeout = 10
+
     def __init__(self, host, port, callback, logger,
-                 user=None, password=None, sessionClass='', 
-                 connectionTimeout=0, subscriptions=None):
+                 user=None, password=None, sessionClass='',
+                 connectionTimeout=0, subscriptions=None, *, tls):
+        self._sslContext = bustls.makeClientContext(tls)
         self.callback = callback
         self._map = {}
         self.messageProcessor = messageprocessor.MessageProcessor()
@@ -239,10 +246,10 @@ class _SessionClient(asyncore.dispatcher):
                     fcntl.fcntl(self.socket.fileno(), fcntl.F_GETFD)
                     | fcntl.FD_CLOEXEC)
         try:
-           asyncore.dispatcher.connect(self, (self.host, self.port))
-           self.connected = True
-           self.connectionStart = None
-           return
+            self._connectTls()
+            self.connected = True
+            self.connectionStart = None
+            return
         except socket.error as err:
             if err.args[0] != errno.ECONNREFUSED:
                 raise
@@ -261,6 +268,57 @@ class _SessionClient(asyncore.dispatcher):
                 'Could not connect.  Retrying for %s more seconds' % int(timeLeft))
             time.sleep(3)
 
+    def _connectTls(self):
+        """
+        Connect the TCP socket and start the TLS handshake. The rest of the
+        handshake is driven by poll(), which raises if the bus cannot be
+        verified; the connect request goes out when it has completed.
+        """
+        sock = self.socket
+        if self._fileno and isinstance(sock, ssl.SSLSocket):
+            # already connected (poll() reconnects on its own): keep the
+            # session, do not start another handshake
+            return
+        sock.settimeout(self.handshakeTimeout)
+        sock.connect((self.host, self.port))
+        sslSock = self._sslContext.wrap_socket(
+            sock, server_hostname=self.host, do_handshake_on_connect=False)
+        sslSock.setblocking(False)
+        self.del_channel()
+        self.set_socket(sslSock)
+        self.addr = (self.host, self.port)
+        self._handshaking = True
+        self._wantWrite = False
+        self._handshakeStart = time.time()
+        # send the ClientHello; the rest follows from poll()
+        self.doHandshake()
+
+    def handshakeFailed(self, err):
+        # a bus we cannot verify (or that rejects us) is final: no retry
+        # and never a plaintext connection
+        self.logger.error('TLS connection to the message bus at %s:%s '
+                          'failed: %s' % (self.host, self.port, err))
+        self._handshaking = False
+        self.connected = False
+        self._discardSocket()
+
+    def handshakeDone(self):
+        self.handle_connect()
+
+    def _checkHandshakeDeadline(self):
+        if (self._handshaking and
+                time.time() - self._handshakeStart > self.handshakeTimeout):
+            err = TimeoutError('TLS handshake with the message bus timed out')
+            self.handshakeFailed(err)
+            raise err
+
+    def _discardSocket(self):
+        self.del_channel()
+        try:
+            self.socket.close()
+        except OSError:
+            pass
+
     def disconnect(self):
         self.closing = True
         self.close()
@@ -272,9 +330,6 @@ class _SessionClient(asyncore.dispatcher):
         else:
             self.logger.error("Error on socket.")
             raise RuntimeError('Socket errored out.')
-
-    def writable(self):
-        return self.messageProcessor.hasData()
 
     def handle_connect(self):
         if self.socket is None:
@@ -289,9 +344,23 @@ class _SessionClient(asyncore.dispatcher):
 
     def handle_write(self):
         self._movedData = True
+        if self._handshaking:
+            self.doHandshake()
+            return
         self.messageProcessor.sendData(self)
 
     def handle_read(self):
+        self._movedData = True
+        if not self.handshakeReady():
+            return
+        while True:
+            self._readOne()
+            # decrypted bytes buffered in the SSL layer do not make the
+            # socket readable again, so drain them now
+            if not self.tlsPending():
+                break
+
+    def _readOne(self):
         self._movedData = True
         try:
             m = self.messageProcessor.processData(self.recv,
@@ -369,6 +438,7 @@ class _SessionClient(asyncore.dispatcher):
     def poll(self, timeout=0.1, maxIterations=10):
         if not self.connected:
             self.connect()
+        self._checkHandshakeDeadline()
         count = 0
         self._movedData = True
         while count < maxIterations:

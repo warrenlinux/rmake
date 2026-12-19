@@ -30,9 +30,10 @@ class WorkerProxy(object):
         self.chrootManager = rootmanager.ChrootManager(self.cfg, self.logger)
 
     def getAdminClient(self):
+        from rmake.messagebus import bustls
         from rmake.multinode import admin
         return admin.getAdminClient(self.cfg.getMessageBusHost(),
-                self.cfg.messageBusPort)
+                self.cfg.messageBusPort, bustls.BusTls.fromConfig(self.cfg))
 
     def deleteChroot(self, host, chrootPath):
         self.getAdminClient().deleteChroot(host, chrootPath)

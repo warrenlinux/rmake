@@ -5,6 +5,7 @@ import socket
 import pytest
 
 from rmake.messagebus import busclient
+from rmake_test import bustlshelp
 
 
 def _closed_port():
@@ -17,7 +18,8 @@ def _closed_port():
 
 def test_connect_refused_raises_socket_error():
     client = busclient.MessageBusClient('127.0.0.1', _closed_port(), None,
-                                        connectionTimeout=0)
+                                        connectionTimeout=0,
+                                        tls=bustlshelp.busTls())
     with pytest.raises(socket.error) as exc:
         client.connect()
     assert exc.value.errno == errno.ECONNREFUSED

@@ -156,7 +156,7 @@ class MessageBusAdminClient(object):
             raise errors.OpenError("No ping attempt was made")
         raise lastError
 
-def getAdminClient(host, port):
-    bus = busclient.MessageBusClient(host, port, None)
+def getAdminClient(host, port, tls):
+    bus = busclient.MessageBusClient(host, port, None, tls=tls)
     bus.logger.setQuietMode()
     return MessageBusAdminClient(bus)

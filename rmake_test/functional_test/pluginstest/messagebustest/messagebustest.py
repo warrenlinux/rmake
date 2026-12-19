@@ -15,6 +15,7 @@
 #
 
 
+from rmake_test import bustlshelp
 from rmake_test import rmakehelp
 
 
@@ -57,16 +58,20 @@ class MessageBusTest(rmakehelp.RmakeHelper):
         logPath = self.workDir + '/messagebus.log'
         messagePath = self.workDir + '/messagebus.messages'
         clientLog = self.workDir + '/client-log'
-        mgr = messagebus.MessageBus('', 0, logPath, messagePath)
+        mgr = messagebus.MessageBus('', 0, logPath, messagePath,
+                                   tls=bustlshelp.busTls())
         mgr.getLogger().disableConsole()
         port = mgr.getPort()
-        client = busclient.MessageBusClient('localhost', port, None, logPath=clientLog)
+        client = busclient.MessageBusClient('localhost', port, None, logPath=clientLog,
+                                          tls=bustlshelp.busTls())
         client.logger.disableConsole()
         client.connect()
-        client2 = busclient.MessageBusClient('localhost', port, None, logPath=clientLog)
+        client2 = busclient.MessageBusClient('localhost', port, None, logPath=clientLog,
+                                          tls=bustlshelp.busTls())
         client2.logger.disableConsole()
         client2.connect()
-        client3 = busclient.MessageBusClient('localhost', port, None, logPath=clientLog)
+        client3 = busclient.MessageBusClient('localhost', port, None, logPath=clientLog,
+                                          tls=bustlshelp.busTls())
         client3.logger.disableConsole()
         client3.connect()
         p = Poller(mgr, client, client2, client3)
@@ -121,13 +126,16 @@ class MessageBusTest(rmakehelp.RmakeHelper):
         messageBusLog = self.workDir + '/messagebus.log'
         messageBusMessages = self.workDir + '/messagebus.messages'
         clientLog = self.workDir + '/client-log'
-        mgr = messagebus.MessageBus('', 0, logPath=messageBusLog, messagePath=messageBusMessages)
+        mgr = messagebus.MessageBus('', 0, logPath=messageBusLog, messagePath=messageBusMessages,
+                                   tls=bustlshelp.busTls())
         mgr._logger.disableConsole()
         port = mgr.getPort()
-        client = busclient.MessageBusClient('localhost', port, None, logPath=clientLog)
+        client = busclient.MessageBusClient('localhost', port, None, logPath=clientLog,
+                                          tls=bustlshelp.busTls())
         client.logger.disableConsole()
         client.connect()
-        client2 = busclient.MessageBusClient('localhost', port, None, logPath=clientLog)
+        client2 = busclient.MessageBusClient('localhost', port, None, logPath=clientLog,
+                                          tls=bustlshelp.busTls())
         client2.logger.disableConsole()
         client2.connect()
         p = Poller(mgr, client, client2)

@@ -41,6 +41,7 @@ from rmake import errors
 from rmake.lib import chrootcache
 from rmake.lib import daemon
 from rmake.lib import procutil
+from rmake.messagebus import bustls
 
 
 class CfgChrootCache(cfg.CfgType):
@@ -103,6 +104,13 @@ class rMakeBuilderConfiguration(daemon.DaemonConfig):
     hostName          = (CfgString, 'localhost')
     verbose           = False
     chrootUser        = (CfgString, constants.chrootUser)
+    # Mutual TLS for the message bus, used by the server (serverrc) and by
+    # the nodes (noderc): the certificate and private key this host presents,
+    # and the CA that signs every certificate the bus accepts. All three are
+    # required and there is no way to turn verification off.
+    messageBusCert    = (CfgPath, None)
+    messageBusKey     = (CfgPath, None)
+    messageBusCA      = (CfgPath, None)
 
     def getCommandSocketDir(self):
         return self.buildDir + '/tmp/'
@@ -434,6 +442,8 @@ class rMakeConfiguration(rMakeBuilderConfiguration):
         return True
 
     def sanityCheckForStart(self):
+        # no plaintext fallback: the bus needs its certificate, key and CA
+        bustls.checkConfig(self)
         if self.proxyUrl is None and self.rbuilderUrl:
             self.proxyUrl = self.rbuilderUrl
         if self.hostName == 'localhost':

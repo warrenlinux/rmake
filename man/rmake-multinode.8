@@ -35,6 +35,9 @@ Port that the rMake server is running its message bus on.  This value must match
 
 Defaults to 50900.
 .TP 4
+.B messageBusCert, messageBusKey, messageBusCA
+Paths of the certificate and private key this host presents on the message bus, and of the CA certificate that signs every certificate the bus accepts.  The message bus uses mutual TLS (TLS 1.2 or newer) and there is no plaintext mode: the server refuses to start unless all three are set and readable, and a node without them cannot connect.  Set the same three values in the server's serverrc and in each node's noderc.  The certificate must be valid for the host name the bus is reached by (a DNS or IP subject alternative name), and the key file should be readable only by the rMake user.
+.TP 4
 .B rmakeUrl
 Location at which to serve rMake.  Can be one of the following:
 unix://<path>  http://localhost:<port>/ or https://localhost:<port>/.  This

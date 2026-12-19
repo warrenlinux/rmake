@@ -17,6 +17,7 @@
 
 import os
 
+from rmake_test import bustlshelp
 from rmake_test import rmakehelp
 
 from conary.deps import deps
@@ -53,7 +54,8 @@ class Node(apirpc.ApiServer):
         self.client = busclient.MessageBusClient('localhost', messageBusPort,
                                                  dispatcher=self,
                                                  sessionClass=self.sessionClass,
-                                                 connectionTimeout=10)
+                                                 connectionTimeout=10,
+                                                 tls=bustlshelp.busTls())
         self.client.logger.setQuietMode()
 
     def poll(self):
@@ -88,7 +90,8 @@ class MethodTest(rmakehelp.RmakeHelper):
         try:
             client = busclient.MessageBusClient('localhost', messageBusPort,
                                                 dispatcher=None,
-                                                sessionClass='NODE_CLI')
+                                                sessionClass='NODE_CLI',
+                                                tls=bustlshelp.busTls())
             while not client.isRegistered():
                 client.poll()
             client = NodeClient(client, node.client.getSessionId())

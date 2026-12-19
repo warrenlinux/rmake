@@ -38,6 +38,7 @@ from rmake.db import database
 from rmake.lib import daemon
 from rmake.lib import server as server_mod
 from rmake.lib import subscriber as subscriber_mod
+from rmake.messagebus import bustls
 from rmake.multinode import admin
 from rmake.multinode.server import dispatcher
 from rmake.multinode.server import messagebus
@@ -89,7 +90,8 @@ register(ResetCommand)
 class AdminCommand(daemon.DaemonCommand):
 
     def _getAdminClient(self, cfg):
-        return admin.getAdminClient(cfg.getMessageBusHost(), cfg.messageBusPort)
+        return admin.getAdminClient(cfg.getMessageBusHost(), cfg.messageBusPort,
+                                    bustls.BusTls.fromConfig(cfg))
 
 
 class StatusCommand(AdminCommand):
@@ -337,7 +339,7 @@ and check the log file at %s for detailed diagnostics.
         util.mkdirChain(os.path.dirname(messages))
         bus = messagebus.MessageBus(servercfg.MESSAGE_BUS_BIND, self.cfg.messageBusPort,
                 logPath,
-                messages)
+                messages, tls=bustls.BusTls.fromConfig(self.cfg))
         pid = self._fork('messagebus', close=True, criticalLogPath=logPath)
         if pid:
             bus._close()
