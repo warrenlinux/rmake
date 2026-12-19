@@ -98,6 +98,40 @@ Example, one host with a separate node host `build1.example`:
   the build chroot can reach.
 * Never commit generated keys or certificates.
 
+## Server and nodes in separate containers
+
+The bus can listen on a network address (`rmake-messagebus --bind ADDR`, with
+`messageBusHost NAME` in serverrc: `rmake-server` then starts no bus of its
+own and tells the nodes to use NAME; the default stays 127.0.0.1). The server
+certificate must name NAME and ADDR (`rmake-bus-certs server DIR NAME ADDR`).
+A node learns the bus address from `rmakeUrl` of its noderc, so the server
+lists an `http://NAME:9999` URL as well as its Unix socket, on one line
+(`rmakeUrl unix:///var/lib/rmake/socket http://NAME:9999`). That
+node-to-server XML-RPC, the internal repository and the proxy are still plain
+HTTP; only the bus is TLS. With an http `rmakeUrl` the server runs under
+gunicorn, whose RPC workers read serverrc again and do not know the password
+the server generates for the internal repository: put a `reposUser` line for
+it in serverrc.
+
+`rmake_test/e2e/multihost.sh` proves this on a temporary docker network, from
+the macOS or Linux host (docker CLI, no container needed):
+
+    cd rmake && bash rmake_test/e2e/multihost.sh
+    CONARY_SRC=/path/to/conary bash rmake_test/e2e/multihost.sh   # default ../conary
+
+It starts two devenv containers on the network (`DEVENV_NETWORK`,
+`DEVENV_NAME`; see devenv/README.md) running `rmake_test/e2e/driver.sh` as
+`E2E_ROLE=server` (repository, bus on the container's address, rmake-server)
+and `E2E_ROLE=node` (rmake-node only). The node gets its certificate, its key,
+`ca.crt` and its noderc (which holds repository passwords) through a handoff
+directory below /build and reaches the server only over the network. The
+one-C-file build must be Built, committed and listed by `conary rq`; from the
+node container a plain TCP client and a client with a certificate of another
+CA (`rmake_test/e2e/busprobe.py`) must be refused, and the server's
+messagebus.log must show both refusals. The containers and the network are
+removed on every exit and the script checks that none carrying its run suffix
+is left. Do not run it at the same time as the local e2e.
+
 ## Rotation
 
 There is no revocation list. To rotate, or after a key may have leaked: make a

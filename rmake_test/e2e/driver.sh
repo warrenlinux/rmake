@@ -27,6 +27,17 @@
 # named like the node, and a client certificate for rmakerc.  Hosted mode
 # also scans for the bus private keys, like for the repository password.
 #
+# E2E_ROLE=local (default) is all of the above in one container.  E2E_ROLE=server
+# and E2E_ROLE=node are the two halves of the two-container proof that
+# multihost.sh starts on a shared container network: the server half runs the
+# repository, the message bus on its network address and rmake-server, and
+# hands the node its certificate, the CA certificate and its configuration
+# through the directory $E2E_HANDOFF; the node half runs only rmake-node, first
+# checking from its own container that the bus refuses a plain TCP client and
+# a client with a certificate of another CA.  Both halves need E2E_SELF (the
+# name of their own container on the network), E2E_PEER (the other container's
+# name) and E2E_HANDOFF (the handoff directory below /build).
+#
 # Needs root and CAP_SYS_ADMIN (chroothelper unshares and mounts).  All state is
 # under $E2E_STATE (default /build/rmake-e2e, the container's named volume) except
 # the rMake server's own directories, which stay in the container.  Warren's
@@ -40,6 +51,22 @@ DISTRO=${DISTRO:-/distro}
 E2E_STATE=${E2E_STATE:-/build/rmake-e2e}
 E2E_REPO=${E2E_REPO:-local}
 case $E2E_REPO in local|hosted) ;; *) echo "driver: E2E_REPO must be local or hosted" >&2; exit 2;; esac
+E2E_ROLE=${E2E_ROLE:-local}
+case $E2E_ROLE in local|server|node) ;; *) echo "driver: E2E_ROLE must be local, server or node" >&2; exit 2;; esac
+if [ "$E2E_ROLE" != local ]; then
+    [ "$E2E_REPO" = local ] || { echo "driver: E2E_ROLE=$E2E_ROLE needs E2E_REPO=local" >&2; exit 2; }
+    for _v in E2E_SELF E2E_PEER E2E_HANDOFF; do
+        case ${!_v:-} in
+            ''|*[!A-Za-z0-9_./-]*|-*|.*) echo "driver: E2E_ROLE=$E2E_ROLE needs a safe $_v" >&2; exit 2;;
+        esac
+    done
+    # the server half runs rm -rf on it as root: only a run directory under /build
+    case $E2E_HANDOFF in
+        /build/rmake-multihost-*/*|*..*) echo "driver: E2E_HANDOFF must be /build/rmake-multihost-<suffix>" >&2; exit 2;;
+        /build/rmake-multihost-?*) ;;
+        *) echo "driver: E2E_HANDOFF must be /build/rmake-multihost-<suffix>" >&2; exit 2;;
+    esac
+fi
 export REPO_PORT=17720
 WORK=$E2E_STATE/work
 POLICY_SRC=${POLICY_SRC:-/policy}
@@ -48,6 +75,17 @@ export PYTHONDONTWRITEBYTECODE=1
 
 BUS_PORT=50900
 NODE_NAME=e2e-node
+# multi-host: the node's certificate directory in its own container, the
+# server's XML-RPC port for the nodes, and the address of the bus (the server
+# half sets BUS_IP and makes its server certificate valid for it)
+NODE_BUS_DIR=/tmp/rmake-e2e-nodebus
+RMAKE_HTTP_PORT=9999
+BUS_IP=127.0.0.1
+BUS_NAMES=
+# how the jobs (and so the node) address the local repository: the Conary
+# client never sends a request for a loopback address through a proxy, so the
+# server half names it by its name on the network, which the proxy reaches
+REPO_ADDR=127.0.0.1
 say() { echo "E2E $1: $2"; }
 dump_logs() {
     local f
@@ -73,7 +111,7 @@ log() { echo "driver: $*" >&2; }
 grep -q '^CapEff:.*' /proc/self/status
 capeff=$(awk '/^CapEff:/ {print $2}' /proc/self/status)
 [ $(( (0x$capeff >> 21) & 1 )) = 1 ] || die "CAP_SYS_ADMIN missing (use devenv/run-rmake)"
-[ -d "$DISTRO" ] || die "$DISTRO (warren checkout) is not mounted"
+[ "$E2E_ROLE" = node ] || [ -d "$DISTRO" ] || die "$DISTRO (warren checkout) is not mounted"
 getent passwd rmake rmake-chroot >/dev/null || die "users rmake and rmake-chroot are missing from the image"
 
 # ---- hosted mode: the repository VM's files and its port ---------------------
@@ -97,10 +135,12 @@ socket.create_connection((u.hostname, u.port or 443), timeout=5).close()
 PY
 fi
 
-mkdir -p "$E2E_STATE"
+# the node half never touches the state of the repository ($E2E_STATE)
+[ "$E2E_ROLE" = node ] || mkdir -p "$E2E_STATE"
 SCRATCH=$(mktemp -d /tmp/rmake-e2e.XXXXXX)
 SERVER_PID=
 NODE_PID=
+BUS_PID=
 SAMPLER_PID=
 TAP_PID=
 BOOT_TMP=
@@ -112,10 +152,13 @@ if [ "$E2E_REPO" = hosted ]; then
 else
     export BOOT=$E2E_STATE/bootstrap
 fi
-. "$DISTRO/lib/repo.sh"
+[ "$E2E_ROLE" = node ] || . "$DISTRO/lib/repo.sh"
 
 stop_rmake() {
     local pid
+    # the standalone bus of the server half daemonises: its pid is in the pid file
+    [ -z "$BUS_PID" ] || kill -TERM "$BUS_PID" 2>/dev/null || true
+    BUS_PID=
     [ -z "$TAP_PID" ] || kill -TERM -- "-$TAP_PID" 2>/dev/null || true
     TAP_PID=
     for pid in $NODE_PID $SERVER_PID; do
@@ -145,7 +188,8 @@ cleanup() {
     set +e
     [ -z "$SAMPLER_PID" ] || kill -TERM -- "-$SAMPLER_PID" 2>/dev/null
     stop_rmake
-    repo_stop
+    [ "$E2E_ROLE" = node ] || repo_stop
+    [ "$E2E_ROLE" != server ] || rm -rf "$E2E_HANDOFF"
     # leftover chroot mounts would make the removal of /var/rmake follow them
     umount -R /var/rmake/chroots 2>/dev/null
     rm -rf "$SCRATCH"
@@ -158,6 +202,8 @@ trap 'exit 143' TERM
 
 # ---- 1. the repository: capsules, conary, conary-policy ----------------------
 # Conary refuses to cook as root: prepare it as the owner of the state directory.
+# (the node half has no repository: this block is skipped, not re-indented)
+if [ "$E2E_ROLE" != node ]; then
 owner=$(stat -c %u:%g "$E2E_STATE")
 [ "${owner%%:*}" != 0 ] || die "$E2E_STATE is owned by root; chown it to the invoking user"
 as_owner() {
@@ -194,6 +240,7 @@ else
     repo_init
     repo_start
     say repository "$(repo_conary rq --labels | grep -c "$REPO_LABEL") troves on $REPO_LABEL"
+fi
 fi
 
 # ---- 2. the rMake server -----------------------------------------------------
@@ -232,22 +279,37 @@ find /etc/conary -name Makefile -delete
 # directory belong to rmake; the CA key and the client key stay root's.
 BUS=$SCRATCH/buscerts
 bus_certs() { python3 "$RMAKE_SRC/commands/rmake-bus-certs" "$@" >/dev/null; }
+# bus_settings FILE NAME [DIR]: the three bus settings of a configuration file,
+# as paths of the certificate NAME (server, the node's name, cli) in DIR ($BUS)
+bus_settings() {
+    local dir=${3:-$BUS}
+    printf 'messageBusCert      %s\nmessageBusKey       %s\nmessageBusCA        %s\n' \
+        "$dir/$2.crt" "$dir/$2.key" "$dir/ca.crt" >> "$1"
+}
+# The server half serves the bus on its address of the container network: the
+# server certificate must be valid for the name and the address the node uses.
+if [ "$E2E_ROLE" = server ]; then
+    BUS_IP=$(getent ahostsv4 "$E2E_SELF" | awk '$1 !~ /^127\./ {print $1; exit}')
+    [ -n "$BUS_IP" ] || die "no network address for $E2E_SELF (is the container on a user-defined network?)"
+    BUS_NAMES="$E2E_SELF $BUS_IP"
+    REPO_ADDR=$E2E_SELF
+fi
+# the node half gets its certificate through the handoff directory instead
+if [ "$E2E_ROLE" != node ]; then
 bus_certs ca "$BUS" || die "cannot make the bus CA"
-bus_certs server "$BUS" || die "cannot make the bus server certificate"
+# BUS_NAMES is empty in local mode: the default names only
+bus_certs server "$BUS" $BUS_NAMES || die "cannot make the bus server certificate"
 bus_certs node "$BUS" "$NODE_NAME" || die "cannot make the bus node certificate"
 bus_certs client "$BUS" cli || die "cannot make the bus client certificate"
 chown rmake:rmake "$BUS" "$BUS/ca.crt" "$BUS/server.crt" "$BUS/server.key" "$BUS/$NODE_NAME.crt" "$BUS/$NODE_NAME.key"
-# bus_settings FILE NAME: the three bus settings of a configuration file, as
-# paths of the certificate NAME (server, the node's name, cli)
-bus_settings() {
-    printf 'messageBusCert      %s\nmessageBusKey       %s\nmessageBusCA        %s\n' \
-        "$BUS/$2.crt" "$BUS/$2.key" "$BUS/ca.crt" >> "$1"
-}
+fi
 
 # The client and server configuration.  The repository password goes into
 # 0600 files, written with builtins only: never into argv, never echoed.
 umask 077
-if [ "$E2E_REPO" = hosted ]; then
+if [ "$E2E_ROLE" = node ]; then
+    :   # the node's configuration is the handoff noderc
+elif [ "$E2E_REPO" = hosted ]; then
     PW=$(<"$PWFILE")
     [ -n "$PW" ] || die "$PWFILE is empty"
     # one-line pattern file for grep -f, trailing newline stripped (an empty
@@ -297,7 +359,7 @@ rmakeUrl            unix:///var/lib/rmake/socket
 buildLabel          localhost@rmake:e2e
 installLabelPath    $REPO_LABEL localhost@rmake:support
 resolveTroves       []
-repositoryMap       localhost http://127.0.0.1:$REPO_PORT/conary/
+repositoryMap       localhost http://$REPO_ADDR:$REPO_PORT/conary/
 user                localhost $REPO_USER $(cat "$BOOT/etc/password")
 # the client loads the recipe on this host, which has no installed policy
 policyDirs          $POLICY_SRC/policy
@@ -314,12 +376,37 @@ RC
     printf 'includeConfigFile   %s\n' "$E2E/serverrc" > "$SCRATCH/serverrc"
     printf 'reposUser           localhost %s %s\n' "$REPO_USER" "$(<"$BOOT/etc/password")" >> "$SCRATCH/serverrc"
     bus_settings "$SCRATCH/serverrc" server
+    if [ "$E2E_ROLE" = server ]; then
+        # The server serves the nodes over the network.  messageBusHost makes
+        # rmake-server start no bus of its own (start_bus runs one bound to
+        # BUS_IP) and tells the nodes where it is; hostName is what the
+        # internal repository and proxy are called to the nodes; the http
+        # rmakeUrl, besides the Unix socket (one line: a second rmakeUrl
+        # line replaces the first), is where a node asks for the bus
+        # address (plain: see docs/message-bus-tls.md).
+        printf 'hostName            %s\nmessageBusHost      %s\nmessageBusPort      %s\nrmakeUrl            unix:///var/lib/rmake/socket http://%s:%s\n' \
+            "$E2E_SELF" "$E2E_SELF" "$BUS_PORT" "$E2E_SELF" "$RMAKE_HTTP_PORT" >> "$SCRATCH/serverrc"
+        printf 'proxyAllowedUpstreams %s:%s\n' "$E2E_SELF" "$REPO_PORT" >> "$SCRATCH/serverrc"
+        # the http server (gunicorn) reads the configuration again, after it
+        # dropped to the rmake user
+        chown rmake:rmake "$SCRATCH/serverrc"
+        # ... and so never sees the password the server would generate for
+        # the internal repository: the clients would get no account for it.
+        # Make it here, in the configuration, and in the file the server
+        # keeps it in (the server then generates none).
+        mkdir -p /srv/rmake/repos
+        python3 -c 'import secrets; print(secrets.token_hex(8))' > /srv/rmake/repos/password
+        chown -R rmake:rmake /srv/rmake/repos
+        printf 'reposUser           rmake-e2e rmake %s\n' "$(</srv/rmake/repos/password)" >> "$SCRATCH/serverrc"
+    fi
     SERVER_RC=$SCRATCH/serverrc
 fi
 umask 022
+if [ "$E2E_ROLE" != node ]; then
 mkdir -p "$SCRATCH/job"
 cp "$E2E/hello.recipe" "$E2E/hello.c" "$SCRATCH/job/"
 chmod 0755 "$SCRATCH" "$SCRATCH/job"
+fi
 
 # rmake COMMAND ARGS...: the client against the server above.  The config
 # options belong after the command name.
@@ -331,24 +418,63 @@ rmake() {
         --build-config-file "$SCRATCH/rmakerc" "$@" </dev/null)
 }
 
-# write_node_rc: $SCRATCH/noderc, the node's own configuration with its
-# repository accounts
+# write_node_rc [OUT [BUSDIR [RMAKEURL]]]: the node's own configuration with its
+# repository accounts, by default $SCRATCH/noderc with the certificates in $BUS
+# and the Unix socket.  The server half writes the one it hands to the node:
+# the certificates are where the node half puts them, and the node asks the
+# server over the network.
 write_node_rc() {
+    local out=${1:-$SCRATCH/noderc}
     (
         umask 077
-        printf 'includeConfigFile   %s\n' "$E2E/noderc" > "$SCRATCH/noderc"
-        bus_settings "$SCRATCH/noderc" "$NODE_NAME"
-        printf 'reposUser           rmake-e2e rmake %s\n' "$(</srv/rmake/repos/password)" >> "$SCRATCH/noderc"
+        printf 'includeConfigFile   %s\n' "$E2E/noderc" > "$out"
+        [ -z "${3:-}" ] || printf 'rmakeUrl            %s\n' "$3" >> "$out"
+        bus_settings "$out" "$NODE_NAME" "${2:-$BUS}"
+        printf 'reposUser           rmake-e2e rmake %s\n' "$(</srv/rmake/repos/password)" >> "$out"
         if [ "$E2E_REPO" = hosted ]; then
-            printf 'reposUser           localhost admin %s\n' "$PW" >> "$SCRATCH/noderc"
+            printf 'reposUser           localhost admin %s\n' "$PW" >> "$out"
         else
-            printf 'reposUser           localhost %s %s\n' "$REPO_USER" "$(<"$BOOT/etc/password")" >> "$SCRATCH/noderc"
+            printf 'reposUser           localhost %s %s\n' "$REPO_USER" "$(<"$BOOT/etc/password")" >> "$out"
         fi
     )
 }
 
-# start_rmake: the server, then the build node (the server does not start one)
-start_rmake() {
+# start_bus: the server half runs the bus itself, bound to BUS_IP only
+# (rmake-server starts none when messageBusHost is set).  The standalone bus
+# daemonises, so its pid comes from the pid file.
+start_bus() {
+    log "starting rmake-messagebus on $BUS_IP:$BUS_PORT"
+    rm -f "$SCRATCH/messagebus.pid"
+    python3 "$RMAKE_SRC/commands/rmake-messagebus" --bind "$BUS_IP" --port "$BUS_PORT" \
+        --cert "$BUS/server.crt" --key "$BUS/server.key" --ca "$BUS/ca.crt" \
+        --log-file /var/log/rmake/messagebus.log --pid-file "$SCRATCH/messagebus.pid" \
+        >> /var/log/rmake/messagebus.out 2>&1 </dev/null
+    for _ in $(seq 40); do
+        [ -s "$SCRATCH/messagebus.pid" ] && break
+        sleep 0.25
+    done
+    [ -s "$SCRATCH/messagebus.pid" ] || die "rmake-messagebus did not start"
+    BUS_PID=$(<"$SCRATCH/messagebus.pid")
+    for _ in $(seq 40); do
+        kill -0 "$BUS_PID" 2>/dev/null || die "rmake-messagebus exited"
+        bus_listening && return 0
+        sleep 0.25
+    done
+    die "rmake-messagebus does not listen on $BUS_IP:$BUS_PORT"
+}
+bus_listening() {
+    python3 - "$BUS_IP" "$BUS_PORT" <<'PY'
+import socket, sys
+try:
+    socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=2).close()
+except OSError:
+    sys.exit(1)
+PY
+}
+
+# start_server: the server, and the node's repository accounts once it is up
+start_server() {
+    [ "$E2E_ROLE" != server ] || start_bus
     log "starting rmake-server"
     setsid python3 "$RMAKE_SRC/commands/rmake-server" start -n --skip-default-config \
         --config-file "$SERVER_RC" >> /var/log/rmake/server.out 2>&1 </dev/null &
@@ -372,6 +498,10 @@ start_rmake() {
     # in argv.
     [ -s /srv/rmake/repos/password ] || die "the internal repository has no password file"
     write_node_rc
+}
+
+# start_node: the build node (the server does not start one)
+start_node() {
     if [ "$E2E_REPO" = hosted ]; then
         # A bus session that listens on the command channel (a TAP session,
         # which only the server certificate may open).  It records what the
@@ -389,9 +519,14 @@ start_rmake() {
     setsid python3 "$RMAKE_SRC/commands/rmake-node" start -n --skip-default-config \
         --config-file "$SCRATCH/noderc" >> /var/log/rmake/node.out 2>&1 </dev/null &
     NODE_PID=$!
-    for _ in $(seq 60); do
+}
+
+# await_node [TRIES]: the node registered at the server under its name (the
+# server half waits for the node in the other container: it has no NODE_PID)
+await_node() {
+    for _ in $(seq "${1:-60}"); do
         rmake list nodes > "$SCRATCH/nodes.out" 2>&1 && grep -q slot "$SCRATCH/nodes.out" && break
-        kill -0 "$NODE_PID" 2>/dev/null || break
+        [ -z "$NODE_PID" ] || kill -0 "$NODE_PID" 2>/dev/null || break
         sleep 2
     done
     grep -q slot "$SCRATCH/nodes.out" || {
@@ -402,40 +537,30 @@ start_rmake() {
     grep -q "$NODE_NAME" "$SCRATCH/nodes.out" || {
         cat "$SCRATCH/nodes.out" >&2; die "node $NODE_NAME is not in rmake list nodes"; }
     say node-name "$NODE_NAME"
-    check_bus_bind
-    check_bus_tls
 }
 
-# check_bus_tls: the bus speaks TLS and nothing else.  A plain connection gets
-# no reply and is closed, and the bus logs the refused handshake.  (The node
-# and the client registering at all is the other half: there is no plaintext
-# mode for them to use.)
+# start_rmake: the server, then the build node
+start_rmake() {
+    start_server
+    start_node
+    await_node
+    check_bus_bind "$BUS_IP"
+    check_bus_tls 127.0.0.1 127.0.0.1
+}
+
+# check_bus_tls HOST PEER: the bus at HOST speaks TLS and nothing else.  A
+# plain connection (busprobe.py) gets no reply and is closed, and the bus logs
+# the refused handshake from PEER, the address the probe connects from.  (The
+# node and the client registering at all is the other half: there is no
+# plaintext mode for them to use.)
 check_bus_tls() {
     local out before
     # count earlier refusals so only one caused by this probe counts
-    before=$(grep -c 'TLS handshake refused from 127.0.0.1' /var/log/rmake/messagebus.log || true)
-    out=$(python3 - "$BUS_PORT" <<'PY'
-import socket, sys
-s = socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=10)
-s.sendall(b'GET / HTTP/1.0\r\n\r\n')
-data = b''
-try:
-    while True:
-        chunk = s.recv(4096)
-        if not chunk:
-            break
-        data += chunk
-except (ConnectionError, socket.timeout) as err:
-    print('closed' if isinstance(err, ConnectionError) else 'hung')
-else:
-    # a TLS alert (record type 21) is the bus refusing, not a reply
-    print('replied' if data and data[0] != 21 else 'closed')
-PY
-)
-    [ "$out" = closed ] || die "a plain connection to the message bus was not refused cleanly ($out)"
+    before=$(grep -c "TLS handshake refused from $2" /var/log/rmake/messagebus.log || true)
+    out=$(python3 "$E2E/busprobe.py" plain "$1" "$BUS_PORT") || die "a plain connection to the message bus was not refused cleanly ($out)"
     local n=
     for _ in $(seq 20); do
-        n=$(grep -c 'TLS handshake refused from 127.0.0.1' /var/log/rmake/messagebus.log || true)
+        n=$(grep -c "TLS handshake refused from $2" /var/log/rmake/messagebus.log || true)
         [ "${n:-0}" -gt "${before:-0}" ] && break
         sleep 0.5
     done
@@ -443,10 +568,12 @@ PY
     say bus-tls "refused-plain"
 }
 
-# check_bus_bind: the message bus listens on 127.0.0.1 and nowhere else
+# check_bus_bind ADDR: the message bus listens on ADDR and nowhere else
 check_bus_bind() {
-    local out
-    out=$(python3 - "$BUS_PORT" <<'PY'
+    local out hex
+    # /proc/net/tcp prints an IPv4 address as its bytes reversed, in hex
+    hex=$(IFS=.; set -- $1; printf '%02X%02X%02X%02X' "$4" "$3" "$2" "$1")
+    out=$(python3 - "$BUS_PORT" "$hex" "$1" <<'PY'
 import socket, struct, sys
 port = int(sys.argv[1])
 found = []
@@ -460,16 +587,16 @@ for path in ('/proc/net/tcp', '/proc/net/tcp6'):
         addr, p = f[1].rsplit(':', 1)
         if int(p, 16) == port and f[3] == '0A':
             found.append((path.rsplit('/', 1)[1], addr))
-bad = [x for x in found if x[1] != '0100007F']
+bad = [x for x in found if x[1] != sys.argv[2]]
 if not found:
     print('none')
 elif bad:
     print('open ' + ' '.join('%s:%s' % x for x in bad))
 else:
-    print('127.0.0.1')
+    print(sys.argv[3])
 PY
 )
-    [ "$out" = 127.0.0.1 ] || die "the message bus on port $BUS_PORT is not bound to 127.0.0.1 only ($out)"
+    [ "$out" = "$1" ] || die "the message bus on port $BUS_PORT is not bound to $1 only ($out)"
     say bus-bind "$out:$BUS_PORT, no other listener (tcp, tcp6)"
 }
 
@@ -608,13 +735,112 @@ hosted_checks_end() {
     say residual-chroot "$(printf '%s' "$files" | grep -c . || true)"
 }
 
+# ---- multi-host: the two halves -----------------------------------------------
+# What the server half hands the node, and nothing else: the node's own
+# certificate and key, the CA certificate (never ca.key, server.key or the
+# client key) and the node's configuration, which holds the repository
+# accounts of the node (reposUser), so the directory is 0700 and the files 0600.
+HANDOFF_FILES="ca.crt $NODE_NAME.crt $NODE_NAME.key noderc"
+# check_handoff: the handoff directory holds exactly HANDOFF_FILES
+check_handoff() {
+    local listing
+    listing=$(ls -A "$E2E_HANDOFF" | sort | tr '\n' ' ')
+    [ "$listing" = "$(printf '%s\n' $HANDOFF_FILES | sort | tr '\n' ' ')" ] ||
+        die "the handoff directory holds unexpected files: $listing"
+}
+write_handoff() {
+    rm -rf "$E2E_HANDOFF"
+    install -d -m 0700 "$E2E_HANDOFF"
+    cp "$BUS/ca.crt" "$BUS/$NODE_NAME.crt" "$BUS/$NODE_NAME.key" "$E2E_HANDOFF/"
+    write_node_rc "$E2E_HANDOFF/noderc" "$NODE_BUS_DIR" "http://$E2E_SELF:$RMAKE_HTTP_PORT"
+    chmod 0600 "$E2E_HANDOFF"/*
+    check_handoff
+    say handoff ready
+}
+
+# check_peer_refusals PEER: the bus log shows the two refusals the node half
+# provoked from PEER's address: a plain TCP client (the TLS server cannot read
+# its request) and a client certificate of another CA
+check_peer_refusals() {
+    local plain= cert=
+    for _ in $(seq 20); do
+        plain=$(grep "TLS handshake refused from $1" /var/log/rmake/messagebus.log |
+            grep -ciE 'http request|wrong version number|unexpected eof|record layer' || true)
+        cert=$(grep "TLS handshake refused from $1" /var/log/rmake/messagebus.log |
+            grep -ciE 'certificate|unknown ca|alert' || true)
+        [ "${plain:-0}" -ge 1 ] && [ "${cert:-0}" -ge 1 ] && break
+        sleep 0.5
+    done
+    if [ "${plain:-0}" -lt 1 ] || [ "${cert:-0}" -lt 1 ]; then
+        grep "TLS handshake refused" /var/log/rmake/messagebus.log >&2 || true
+        die "messagebus.log lacks the refusals from $1 (plain: ${plain:-0}, certificate: ${cert:-0})"
+    fi
+    say bus-refused-peer "$1: $plain plain, $cert certificate"
+}
+
+# node half: probe the bus, start the node and watch its log until stopped
+run_node() {
+    local f listing
+    for _ in $(seq 120); do
+        [ -s "$E2E_HANDOFF/noderc" ] && break
+        sleep 1
+    done
+    [ -s "$E2E_HANDOFF/noderc" ] || die "no handoff in $E2E_HANDOFF"
+    check_handoff
+    # copy into this container, owned by rmake, then delete the handoff copy
+    install -d -o rmake -g rmake -m 0700 "$NODE_BUS_DIR"
+    for f in ca.crt "$NODE_NAME.crt" "$NODE_NAME.key"; do
+        install -o rmake -g rmake -m 0600 "$E2E_HANDOFF/$f" "$NODE_BUS_DIR/$f"
+    done
+    install -m 0600 "$E2E_HANDOFF/noderc" "$SCRATCH/noderc"
+    rm -rf "$E2E_HANDOFF"
+    say handoff received
+    # The bus refuses a plain client and a client of another CA.  The probe
+    # verifies the bus with the real ca.crt, so a failure of the second can
+    # only be the bus judging the certificate.
+    local other=$SCRATCH/otherca out
+    bus_certs ca "$other" || die "cannot make another CA"
+    bus_certs client "$other" cli || die "cannot make a certificate of another CA"
+    out=$(python3 "$E2E/busprobe.py" plain "$E2E_PEER" "$BUS_PORT") || die "the bus did not refuse a plain client ($out)"
+    say bus-plain "refused"
+    out=$(python3 "$E2E/busprobe.py" wrongca "$E2E_PEER" "$BUS_PORT" "$other/cli.crt" "$other/cli.key" \
+        "$NODE_BUS_DIR/ca.crt") || die "the bus did not refuse a certificate of another CA ($out)"
+    say bus-wrongca "refused"
+    start_node
+    local chroot= build=
+    while kill -0 "$NODE_PID" 2>/dev/null; do
+        if [ -z "$chroot" ] && grep -q 'Creating chroot' /var/log/rmake/rmake-node.log 2>/dev/null; then
+            say chroot yes
+            chroot=1
+        fi
+        if [ -z "$build" ] && grep -q 'Received build command' /var/log/rmake/rmake-node.log 2>/dev/null; then
+            say node-build "$NODE_NAME"
+            build=1
+        fi
+        sleep 1
+    done
+    die "the node exited"
+}
+if [ "$E2E_ROLE" = node ]; then
+    run_node
+fi
+
 # ---- 3. build, commit, query -------------------------------------------------
 if [ "$E2E_REPO" = hosted ]; then
     # a cache from an earlier run must not stand in for the repository
     rm -rf /srv/rmake/proxy
     hosted_checks_begin
 fi
-start_rmake
+if [ "$E2E_ROLE" = server ]; then
+    start_server
+    write_handoff
+    # the node half starts once it sees the handoff and registers over the network
+    await_node "${E2E_NODE_WAIT:-150}"
+    check_bus_bind "$BUS_IP"
+    check_peer_refusals "$(getent ahostsv4 "$E2E_PEER" | awk '{print $1; exit}')"
+else
+    start_rmake
+fi
 
 rmake build --no-watch hello.recipe > "$SCRATCH/build.out" 2>&1 || {
     cat "$SCRATCH/build.out" >&2; die "rmake build failed"; }
@@ -631,14 +857,16 @@ cat "$SCRATCH/poll.out" >&2
 state=$(rmake query "$JOB" --info | tr -s ' ' | head -n 1)
 echo "$state" | grep -qE 'State: +Built' || { echo "$state" >&2; die "job $JOB is not Built"; }
 say state Built
-# the node log shows the chroot being created and the build cooked inside it
-grep -q 'Creating chroot' /var/log/rmake/rmake-node.log ||
-    die "the job was Built but no chroot was created"
-say chroot yes
-# and the node, not the server, ran it
-grep -q 'Received build command' /var/log/rmake/rmake-node.log ||
-    die "the node log shows no build command: the job did not run on the node"
-say node-build "$NODE_NAME"
+if [ "$E2E_ROLE" = local ]; then
+    # the node log shows the chroot being created and the build cooked inside it
+    grep -q 'Creating chroot' /var/log/rmake/rmake-node.log ||
+        die "the job was Built but no chroot was created"
+    say chroot yes
+    # and the node, not the server, ran it
+    grep -q 'Received build command' /var/log/rmake/rmake-node.log ||
+        die "the node log shows no build command: the job did not run on the node"
+    say node-build "$NODE_NAME"
+fi
 
 rmake commit "$JOB" -m "e2e commit" > "$SCRATCH/commit.out" 2>&1 || { cat "$SCRATCH/commit.out" >&2; die "rmake commit failed"; }
 cat "$SCRATCH/commit.out" >&2
@@ -734,6 +962,9 @@ else
     cat "$SCRATCH/rq.out" >&2
     say rq "$(sed -n 's/^hello=//p' "$SCRATCH/rq.out" | head -n 1)"
     say committed "$(grep -oE '^ +hello=[^[ ]+' "$SCRATCH/commit.out" | head -n 1 | sed 's/^ *hello=//')"
+    # the node is in the other container: nothing to kill here; the node half
+    # reports its own chroot and build markers
+    [ "$E2E_ROLE" = local ] || exit 0
 
     # ---- node loss: the node dies under a running build.  The job must fail
     # with a message that names the node; the server and its dispatcher keep

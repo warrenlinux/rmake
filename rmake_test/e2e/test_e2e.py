@@ -40,13 +40,17 @@ pytestmark = pytest.mark.skipif(
 
 # Variables that make driver.sh / Warren's lib/repo.sh behave as hosted.
 HOSTED_ONLY = ('REPO_URL', 'REPO_MODE', 'REPO_CA', 'REPO_PWFILE', 'REPO_USER')
+# The variables of the two-container proof (multihost.sh): an exported value
+# must not turn this single-host run into one half of it.
+MULTIHOST_ONLY = ('E2E_SELF', 'E2E_PEER', 'E2E_HANDOFF', 'E2E_NODE_WAIT')
 
 
 def _localEnv(environ=None):
     """The environment for a local-mode driver run."""
     env = {k: v for k, v in (os.environ if environ is None else environ).items()
-            if k not in HOSTED_ONLY}
+            if k not in HOSTED_ONLY + MULTIHOST_ONLY}
     env['E2E_REPO'] = 'local'
+    env['E2E_ROLE'] = 'local'
     return env
 
 
