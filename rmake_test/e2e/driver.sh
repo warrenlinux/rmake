@@ -47,6 +47,9 @@ set -euo pipefail
 
 E2E=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 RMAKE_SRC=$(cd "$E2E/../.." && pwd)
+# the start-up, configuration and secret-scan functions Warren's build-source.sh uses too
+[ -f "$RMAKE_SRC/extra/rmake-host.sh" ] || { echo "driver: $RMAKE_SRC/extra/rmake-host.sh is missing" >&2; exit 2; }
+. "$RMAKE_SRC/extra/rmake-host.sh"
 DISTRO=${DISTRO:-/distro}
 E2E_STATE=${E2E_STATE:-/build/rmake-e2e}
 E2E_REPO=${E2E_REPO:-local}
@@ -74,7 +77,9 @@ export PYTHONPATH=/src:$RMAKE_SRC
 export PYTHONDONTWRITEBYTECODE=1
 
 BUS_PORT=50900
-NODE_NAME=e2e-node
+RMAKE_NODE_NAME=e2e-node
+RMAKE_REPOS_NAME=rmake-e2e
+RMAKE_BUS_PORT=$BUS_PORT
 # multi-host: the node's certificate directory in its own container, the
 # server's XML-RPC port for the nodes, and the address of the bus (the server
 # half sets BUS_IP and makes its server certificate valid for it)
@@ -87,20 +92,11 @@ BUS_NAMES=
 # server half names it by its name on the network, which the proxy reaches
 REPO_ADDR=127.0.0.1
 say() { echo "E2E $1: $2"; }
-dump_logs() {
-    local f
-    for f in /var/log/rmake/*.log /var/log/rmake/*.out; do
-        [ -s "$f" ] || continue
-        case $f in */repos.log|*/messagebus.log|*/xmlrpc.log) continue;; esac
-        # the proxy is the TLS endpoint of the hosted mode: its log tells why
-        [ "$E2E_REPO" = hosted ] || case $f in */proxy.log) continue;; esac
-        echo "---- $f (tail)" >&2
-        tail -n 40 "$f" >&2
-    done
-}
+# the proxy is the TLS endpoint of the hosted mode: its log tells why
+[ "$E2E_REPO" = hosted ] || RMAKE_DUMP_SKIP='*/proxy.log'
 die() {
     echo "driver: $*" >&2
-    dump_logs
+    rmake_dump_logs
     # E2E_HOLD=1: keep the container for docker exec while debugging
     [ -z "${E2E_HOLD:-}" ] || sleep 3000
     exit 1
@@ -138,10 +134,7 @@ fi
 # the node half never touches the state of the repository ($E2E_STATE)
 [ "$E2E_ROLE" = node ] || mkdir -p "$E2E_STATE"
 SCRATCH=$(mktemp -d /tmp/rmake-e2e.XXXXXX)
-SERVER_PID=
-NODE_PID=
 BUS_PID=
-SAMPLER_PID=
 TAP_PID=
 BOOT_TMP=
 if [ "$E2E_REPO" = hosted ]; then
@@ -155,19 +148,12 @@ fi
 [ "$E2E_ROLE" = node ] || . "$DISTRO/lib/repo.sh"
 
 stop_rmake() {
-    local pid
     # the standalone bus of the server half daemonises: its pid is in the pid file
     [ -z "$BUS_PID" ] || kill -TERM "$BUS_PID" 2>/dev/null || true
     BUS_PID=
     [ -z "$TAP_PID" ] || kill -TERM -- "-$TAP_PID" 2>/dev/null || true
     TAP_PID=
-    for pid in $NODE_PID $SERVER_PID; do
-        kill -TERM -- "-$pid" 2>/dev/null || true
-        for _ in $(seq 30); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
-        kill -KILL -- "-$pid" 2>/dev/null || true
-    done
-    NODE_PID=
-    SERVER_PID=
+    rmake_stop_daemons
 }
 
 # kill_node_leftovers: after the node was killed, no process may keep a chroot
@@ -186,7 +172,7 @@ kill_node_leftovers() {
 cleanup() {
     local rc=$?
     set +e
-    [ -z "$SAMPLER_PID" ] || kill -TERM -- "-$SAMPLER_PID" 2>/dev/null
+    rmake_sampler_stop
     stop_rmake
     [ "$E2E_ROLE" = node ] || repo_stop
     [ "$E2E_ROLE" != server ] || rm -rf "$E2E_HANDOFF"
@@ -244,48 +230,17 @@ fi
 fi
 
 # ---- 2. the rMake server -----------------------------------------------------
-# Start from empty server state. The local and hosted modes both call their
-# repository "localhost", so an internal repository, job database or cache
-# left by the other mode in the same container points at the wrong upstream
-# (a shadow whose history names troves the new upstream lacks: File Stream
-# Missing). These directories are container-local.
-umount -R /var/rmake/chroots 2>/dev/null || true
-rm -rf /var/rmake /var/log/rmake /var/lib/rmake /srv/rmake
-for d in /var/rmake /var/log/rmake /var/lib/rmake /srv/rmake /usr/libexec/rmake; do
-    mkdir -p "$d"
-done
-chown rmake:rmake /var/rmake /var/log/rmake /var/lib/rmake /srv/rmake
-chmod 0700 /var/rmake
-# the build node insists on these, owned by rmake and mode 0700
-for d in /var/rmake/chroots /var/rmake/archive /var/rmake/tmp; do
-    install -d -o rmake -g rmake -m 0700 "$d"
-done
-# chroothelper must be setuid root and runnable by the rmake user only; it
-# drops to rmake-chroot itself.  Installed in the container's own filesystem,
-# never on the bind mount.
-install -o root -g rmake -m 4750 "$RMAKE_SRC/commands/chroothelper" /usr/libexec/rmake/chroothelper
-install -o root -g root -m 0755 "$RMAKE_SRC/commands/gen-cert.sh" /usr/libexec/rmake/gen-cert.sh
-
-# Conary's configuration files where Conary looks for them (the rMake client
-# and server read archDirs, useDirs and the rest from the default /etc/conary)
-mkdir -p /etc/conary
-cp -R /src/config/arch /src/config/use /src/config/components /src/config/site /etc/conary/
-cp /src/config/macros /etc/conary/macros
-find /etc/conary -name Makefile -delete
+# Start from empty server state, chroothelper, /etc/conary (rmake_prepare).  The
+# local and hosted modes both call their repository "localhost", so an
+# internal repository, job database or cache left by the other mode in the
+# same container would point at the wrong upstream (a shadow whose history
+# names troves the new upstream lacks: File Stream Missing).
+rmake_prepare
 
 # The bus certificates: a CA of this run, in a private directory of its own
-# (not below an rMake directory the leak scan reads).  The server and the node
-# drop to the rmake user before they read their keys, so those files and the
-# directory belong to rmake; the CA key and the client key stay root's.
+# (not below an rMake directory the leak scan reads).
 BUS=$SCRATCH/buscerts
-bus_certs() { python3 "$RMAKE_SRC/commands/rmake-bus-certs" "$@" >/dev/null; }
-# bus_settings FILE NAME [DIR]: the three bus settings of a configuration file,
-# as paths of the certificate NAME (server, the node's name, cli) in DIR ($BUS)
-bus_settings() {
-    local dir=${3:-$BUS}
-    printf 'messageBusCert      %s\nmessageBusKey       %s\nmessageBusCA        %s\n' \
-        "$dir/$2.crt" "$dir/$2.key" "$dir/ca.crt" >> "$1"
-}
+RMAKE_BUS_DIR=$BUS
 # The server half serves the bus on its address of the container network: the
 # server certificate must be valid for the name and the address the node uses.
 if [ "$E2E_ROLE" = server ]; then
@@ -296,86 +251,51 @@ if [ "$E2E_ROLE" = server ]; then
 fi
 # the node half gets its certificate through the handoff directory instead
 if [ "$E2E_ROLE" != node ]; then
-bus_certs ca "$BUS" || die "cannot make the bus CA"
 # BUS_NAMES is empty in local mode: the default names only
-bus_certs server "$BUS" $BUS_NAMES || die "cannot make the bus server certificate"
-bus_certs node "$BUS" "$NODE_NAME" || die "cannot make the bus node certificate"
-bus_certs client "$BUS" cli || die "cannot make the bus client certificate"
-chown rmake:rmake "$BUS" "$BUS/ca.crt" "$BUS/server.crt" "$BUS/server.key" "$BUS/$NODE_NAME.crt" "$BUS/$NODE_NAME.key"
+# shellcheck disable=SC2086
+rmake_bus_certs $BUS_NAMES || die "cannot make the bus certificates"
 fi
 
 # The client and server configuration.  The repository password goes into
 # 0600 files, written with builtins only: never into argv, never echoed.
-umask 077
-if [ "$E2E_ROLE" = node ]; then
-    :   # the node's configuration is the handoff noderc
-elif [ "$E2E_REPO" = hosted ]; then
-    PW=$(<"$PWFILE")
-    [ -n "$PW" ] || die "$PWFILE is empty"
-    # one-line pattern file for grep -f, trailing newline stripped (an empty
-    # line would match everything)
-    printf '%s\n' "$PW" > "$SCRATCH/pattern"
-    # and the base64 lines of every bus private key (a zero from an empty
-    # pattern would prove nothing: rmake-bus-certs fails without key lines)
-    python3 "$RMAKE_SRC/commands/rmake-bus-certs" key-pattern "$BUS" "$SCRATCH/keypattern" >/dev/null ||
-        die "no bus key pattern"
-    cat "$SCRATCH/keypattern" >> "$SCRATCH/pattern"
-    # write_client_rc CA: the rMake client config
-    write_client_rc() {
-        cat > "$SCRATCH/rmakerc" <<RC
-rmakeUrl            unix:///var/lib/rmake/socket
-buildLabel          localhost@rmake:e2e
-# the conary built from this checkout comes first: the hosted one predates it;
-# the toolchain label is last, so a runtime name always resolves to fc45
-installLabelPath    localhost@rmake:support $BOOTSTRAP_LABEL $DEVEL_LABEL
-resolveTroves       []
-repositoryMap       localhost $REPO_URL
-trustedCerts        $1
-# the client loads the recipe on this host, which has no installed policy
-policyDirs          $POLICY_SRC/policy
-enforceManagedPolicy False
-buildFlavor         is: $REPO_ARCH
-flavor              is: $REPO_ARCH
-name                rMake End To End
-contact             e2e@example.invalid
-RC
-        printf 'user                localhost admin %s\n' "$PW" >> "$SCRATCH/rmakerc"
-        bus_settings "$SCRATCH/rmakerc" cli
-    }
-    # write_server_rc CA: the static settings plus the CA the proxy trusts and
-    # the repository user
-    write_server_rc() {
-        printf 'includeConfigFile   %s\n' "$E2E/serverrc-hosted" > "$SCRATCH/serverrc"
-        printf 'trustedCerts        %s\n' "$1" >> "$SCRATCH/serverrc"
-        printf 'reposUser           localhost admin %s\n' "$PW" >> "$SCRATCH/serverrc"
-        bus_settings "$SCRATCH/serverrc" server
-    }
-    write_client_rc "$CA"
-    write_server_rc "$CA"
-    SERVER_RC=$SCRATCH/serverrc
-else
-    cat > "$SCRATCH/rmakerc" <<RC
-rmakeUrl            unix:///var/lib/rmake/socket
-buildLabel          localhost@rmake:e2e
-installLabelPath    $REPO_LABEL localhost@rmake:support
-resolveTroves       []
-repositoryMap       localhost http://$REPO_ADDR:$REPO_PORT/conary/
-user                localhost $REPO_USER $(cat "$BOOT/etc/password")
-# the client loads the recipe on this host, which has no installed policy
-policyDirs          $POLICY_SRC/policy
-enforceManagedPolicy False
-buildFlavor         is: $REPO_ARCH
-flavor              is: $REPO_ARCH
-name                rMake End To End
-contact             e2e@example.invalid
-RC
-    bus_settings "$SCRATCH/rmakerc" cli
-    # the job database keeps no credentials: the server supplies the
-    # repository user to the builds (reposUser), the client's own is for
-    # its own use
-    printf 'includeConfigFile   %s\n' "$E2E/serverrc" > "$SCRATCH/serverrc"
-    printf 'reposUser           localhost %s %s\n' "$REPO_USER" "$(<"$BOOT/etc/password")" >> "$SCRATCH/serverrc"
-    bus_settings "$SCRATCH/serverrc" server
+# repo_account FILE KEYWORD: the account of the repository the builds read from
+repo_account() {
+    if [ "$E2E_REPO" = hosted ]; then
+        rmake_account "$1" "$2" localhost admin "$PWFILE"
+    else
+        rmake_account "$1" "$2" localhost "$REPO_USER" "$BOOT/etc/password"
+    fi
+}
+write_client_rc() {
+    if [ "$E2E_REPO" = hosted ]; then
+        # the conary built from this checkout comes first: the hosted one predates it;
+        # the toolchain label is last, so a runtime name always resolves to fc45
+        rmake_write_rmakerc "$SCRATCH/rmakerc" localhost@rmake:e2e \
+            "localhost@rmake:support $BOOTSTRAP_LABEL $DEVEL_LABEL" "$REPO_URL" "$CA" \
+            "$POLICY_SRC/policy" "rMake End To End" e2e@example.invalid
+    else
+        rmake_write_rmakerc "$SCRATCH/rmakerc" localhost@rmake:e2e \
+            "$REPO_LABEL localhost@rmake:support" "http://$REPO_ADDR:$REPO_PORT/conary/" "" \
+            "$POLICY_SRC/policy" "rMake End To End" e2e@example.invalid
+    fi
+    repo_account "$SCRATCH/rmakerc" user
+    rmake_bus_settings "$SCRATCH/rmakerc" cli
+}
+# write_server_rc [CA]: CA is the certificate the proxy verifies the hosted
+# repository with.  The job database keeps no credentials: the server supplies
+# the repository user to the builds (reposUser), the client's own is for its
+# own use.
+write_server_rc() {
+    local ups="localhost:$REPO_PORT 127.0.0.1:$REPO_PORT"
+    [ "$E2E_ROLE" != server ] || ups="$ups $E2E_SELF:$REPO_PORT"
+    # hosted: the hosted repository too (the local one's entries stay, nothing
+    # listens there in this mode)
+    [ "$E2E_REPO" != hosted ] || ups="$ups host.docker.internal:8443"
+    # shellcheck disable=SC2086
+    rmake_write_serverrc "$SCRATCH/serverrc" "$RMAKE_REPOS_NAME" $ups
+    [ -z "${1:-}" ] || printf 'trustedCerts        %s\n' "$1" >> "$SCRATCH/serverrc"
+    repo_account "$SCRATCH/serverrc" reposUser
+    rmake_bus_settings "$SCRATCH/serverrc" server
     if [ "$E2E_ROLE" = server ]; then
         # The server serves the nodes over the network.  messageBusHost makes
         # rmake-server start no bus of its own (start_bus runs one bound to
@@ -386,7 +306,6 @@ RC
         # address (plain: see docs/message-bus-tls.md).
         printf 'hostName            %s\nmessageBusHost      %s\nmessageBusPort      %s\nrmakeUrl            unix:///var/lib/rmake/socket http://%s:%s\n' \
             "$E2E_SELF" "$E2E_SELF" "$BUS_PORT" "$E2E_SELF" "$RMAKE_HTTP_PORT" >> "$SCRATCH/serverrc"
-        printf 'proxyAllowedUpstreams %s:%s\n' "$E2E_SELF" "$REPO_PORT" >> "$SCRATCH/serverrc"
         # the http server (gunicorn) reads the configuration again, after it
         # dropped to the rmake user
         chown rmake:rmake "$SCRATCH/serverrc"
@@ -394,29 +313,31 @@ RC
         # the internal repository: the clients would get no account for it.
         # Make it here, in the configuration, and in the file the server
         # keeps it in (the server then generates none).
-        mkdir -p /srv/rmake/repos
-        python3 -c 'import secrets; print(secrets.token_hex(8))' > /srv/rmake/repos/password
+        install -d -m 0700 /srv/rmake/repos
+        (umask 077; python3 -c 'import secrets; print(secrets.token_hex(8))' > /srv/rmake/repos/password)
         chown -R rmake:rmake /srv/rmake/repos
-        printf 'reposUser           rmake-e2e rmake %s\n' "$(</srv/rmake/repos/password)" >> "$SCRATCH/serverrc"
+        rmake_account "$SCRATCH/serverrc" reposUser "$RMAKE_REPOS_NAME" rmake /srv/rmake/repos/password
     fi
-    SERVER_RC=$SCRATCH/serverrc
+}
+if [ "$E2E_ROLE" != node ]; then
+    if [ "$E2E_REPO" = hosted ]; then
+        # one-line pattern file for grep -f, and the base64 lines of every bus
+        # private key (a zero from an empty pattern would prove nothing)
+        rmake_secret_pattern "$SCRATCH/pattern" "$PWFILE" "$BUS" || die "no password or bus key pattern"
+        write_client_rc
+        write_server_rc "$CA"
+    else
+        write_client_rc
+        write_server_rc
+    fi
 fi
-umask 022
 if [ "$E2E_ROLE" != node ]; then
 mkdir -p "$SCRATCH/job"
 cp "$E2E/hello.recipe" "$E2E/hello.c" "$SCRATCH/job/"
 chmod 0755 "$SCRATCH" "$SCRATCH/job"
 fi
-
-# rmake COMMAND ARGS...: the client against the server above.  The config
-# options belong after the command name.
-rmake() {
-    local cmd=$1
-    shift
-    (cd "$SCRATCH/job" && HOME=$SCRATCH timeout "${RMAKE_TIMEOUT:-300}" \
-        python3 "$RMAKE_SRC/commands/rmake" "$cmd" --skip-default-config \
-        --build-config-file "$SCRATCH/rmakerc" "$@" </dev/null)
-}
+# the client runs where the recipe is
+RMAKE_CWD=$SCRATCH/job
 
 # write_node_rc [OUT [BUSDIR [RMAKEURL]]]: the node's own configuration with its
 # repository accounts, by default $SCRATCH/noderc with the certificates in $BUS
@@ -425,18 +346,13 @@ rmake() {
 # server over the network.
 write_node_rc() {
     local out=${1:-$SCRATCH/noderc}
-    (
-        umask 077
-        printf 'includeConfigFile   %s\n' "$E2E/noderc" > "$out"
-        [ -z "${3:-}" ] || printf 'rmakeUrl            %s\n' "$3" >> "$out"
-        bus_settings "$out" "$NODE_NAME" "${2:-$BUS}"
-        printf 'reposUser           rmake-e2e rmake %s\n' "$(</srv/rmake/repos/password)" >> "$out"
-        if [ "$E2E_REPO" = hosted ]; then
-            printf 'reposUser           localhost admin %s\n' "$PW" >> "$out"
-        else
-            printf 'reposUser           localhost %s %s\n' "$REPO_USER" "$(<"$BOOT/etc/password")" >> "$out"
-        fi
-    )
+    rmake_write_noderc "$out" "$RMAKE_NODE_NAME" "${3:-}"
+    rmake_bus_settings "$out" "$RMAKE_NODE_NAME" "${2:-$BUS}"
+    if [ "$E2E_REPO" = hosted ]; then
+        rmake_node_accounts "$out" localhost admin "$PWFILE"
+    else
+        rmake_node_accounts "$out" localhost "$REPO_USER" "$BOOT/etc/password"
+    fi
 }
 
 # start_bus: the server half runs the bus itself, bound to BUS_IP only
@@ -475,29 +391,11 @@ PY
 # start_server: the server, and the node's repository accounts once it is up
 start_server() {
     [ "$E2E_ROLE" != server ] || start_bus
-    log "starting rmake-server"
-    setsid python3 "$RMAKE_SRC/commands/rmake-server" start -n --skip-default-config \
-        --config-file "$SERVER_RC" >> /var/log/rmake/server.out 2>&1 </dev/null &
-    SERVER_PID=$!
-    local pinged=
-    for _ in $(seq 60); do
-        if rmake ping > "$SCRATCH/ping.out" 2>&1; then pinged=1; break; fi
-        kill -0 "$SERVER_PID" 2>/dev/null || break
-        sleep 2
-    done
-    if [ -z "$pinged" ]; then
-        cat "$SCRATCH/ping.out" /var/log/rmake/server.out >&2
-        tail -n 40 /var/log/rmake/rmake-server.log >&2 || true
-        die "rmake ping failed"
-    fi
+    rmake_start_server "$SCRATCH/serverrc" || die "rmake ping failed"
     say ping "$(cat "$SCRATCH/ping.out")"
-
     # Job configurations cross the message bus without credentials: the node
-    # has its own, for the internal repository (the server made its password
-    # when it started) and the repository the builds read from.  0600, never
-    # in argv.
-    [ -s /srv/rmake/repos/password ] || die "the internal repository has no password file"
-    write_node_rc
+    # has its own (rmake_node_accounts), 0600, never in argv.
+    write_node_rc || die "cannot write the node's accounts"
 }
 
 # start_node: the build node (the server does not start one)
@@ -515,28 +413,15 @@ start_node() {
         [ -e "$SCRATCH/bus.ready" ] || { cat "$SCRATCH/bustap.out" >&2; die "the bus tap did not connect"; }
     fi
 
-    log "starting rmake-node"
-    setsid python3 "$RMAKE_SRC/commands/rmake-node" start -n --skip-default-config \
-        --config-file "$SCRATCH/noderc" >> /var/log/rmake/node.out 2>&1 </dev/null &
-    NODE_PID=$!
+    rmake_start_node "$SCRATCH/noderc"
 }
 
 # await_node [TRIES]: the node registered at the server under its name (the
-# server half waits for the node in the other container: it has no NODE_PID)
+# server half waits for the node in the other container: it has no RMAKE_NODE_PID)
 await_node() {
-    for _ in $(seq "${1:-60}"); do
-        rmake list nodes > "$SCRATCH/nodes.out" 2>&1 && grep -q slot "$SCRATCH/nodes.out" && break
-        [ -z "$NODE_PID" ] || kill -0 "$NODE_PID" 2>/dev/null || break
-        sleep 2
-    done
-    grep -q slot "$SCRATCH/nodes.out" || {
-        cat "$SCRATCH/nodes.out" /var/log/rmake/node.out >&2
-        die "the build node did not register"; }
+    rmake_await_node "$@" || die "the build node did not register (see above)"
     say node "$(head -n 1 "$SCRATCH/nodes.out")"
-    # the node registered under its configured name
-    grep -q "$NODE_NAME" "$SCRATCH/nodes.out" || {
-        cat "$SCRATCH/nodes.out" >&2; die "node $NODE_NAME is not in rmake list nodes"; }
-    say node-name "$NODE_NAME"
+    say node-name "$RMAKE_NODE_NAME"
 }
 
 # start_rmake: the server, then the build node
@@ -570,67 +455,10 @@ check_bus_tls() {
 
 # check_bus_bind ADDR: the message bus listens on ADDR and nowhere else
 check_bus_bind() {
-    local out hex
-    # /proc/net/tcp prints an IPv4 address as its bytes reversed, in hex
-    hex=$(IFS=.; set -- $1; printf '%02X%02X%02X%02X' "$4" "$3" "$2" "$1")
-    out=$(python3 - "$BUS_PORT" "$hex" "$1" <<'PY'
-import socket, struct, sys
-port = int(sys.argv[1])
-found = []
-for path in ('/proc/net/tcp', '/proc/net/tcp6'):
-    try:
-        lines = open(path).read().splitlines()[1:]
-    except OSError:
-        continue
-    for line in lines:
-        f = line.split()
-        addr, p = f[1].rsplit(':', 1)
-        if int(p, 16) == port and f[3] == '0A':
-            found.append((path.rsplit('/', 1)[1], addr))
-bad = [x for x in found if x[1] != sys.argv[2]]
-if not found:
-    print('none')
-elif bad:
-    print('open ' + ' '.join('%s:%s' % x for x in bad))
-else:
-    print(sys.argv[3])
-PY
-)
-    [ "$out" = "$1" ] || die "the message bus on port $BUS_PORT is not bound to $1 only ($out)"
+    local out
+    out=$(rmake_check_bus_bind "$1" "$BUS_PORT") ||
+        die "the message bus on port $BUS_PORT is not bound to $1 only ($out)"
     say bus-bind "$out:$BUS_PORT, no other listener (tcp, tcp6)"
-}
-
-# ---- hosted: the secret scanners and the argv sampler ------------------------
-# scan_files PATTERNFILE PATH...  names of the files holding a pattern
-scan_files() {
-    local pat=$1
-    shift
-    grep -rlaF -f "$pat" -- "$@" 2>/dev/null
-}
-# scan_db PATTERNFILE DBFILE  number of lines of the SQL dump with a pattern
-scan_db() {
-    python3 -c '
-import sqlite3, sys
-con = sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True)
-for line in con.iterdump():
-    print(line)
-' "$2" 2>/dev/null | grep -cF -f "$1" || true
-}
-# scan_argv PATTERNFILE  "pid:comm" of every process whose argv has a pattern
-scan_argv() {
-    local f p
-    for f in $(grep -alF -f "$1" /proc/[0-9]*/cmdline 2>/dev/null); do
-        p=${f#/proc/}
-        p=${p%/cmdline}
-        echo "$p:$(cat "/proc/$p/comm" 2>/dev/null)"
-    done
-}
-sqlite_files() {
-    local f
-    for f in $(find /srv/rmake /var/lib/rmake -type f 2>/dev/null); do
-        [ "$(head -c 15 "$f" 2>/dev/null)" = "SQLite format 3" ] && echo "$f"
-    done
-    return 0
 }
 
 hosted_checks_begin() {
@@ -639,7 +467,7 @@ hosted_checks_begin() {
     printf '%s\n' "$canary" > "$SCRATCH/canary"
     mkdir -p "$SCRATCH/control"
     printf 'x %s y\n' "$canary" > "$SCRATCH/control/file"
-    scan_files "$SCRATCH/canary" "$SCRATCH/control" | grep -q control/file ||
+    rmake_scan_files "$SCRATCH/canary" "$SCRATCH/control" | grep -q control/file ||
         die "scanner control: the log scanner missed a canary"
     python3 -c '
 import sqlite3, sys
@@ -648,14 +476,9 @@ con.execute("create table t (v text)")
 con.execute("insert into t values (?)", (sys.argv[2],))
 con.commit()
 ' "$SCRATCH/control/db" "$canary" || die "scanner control: no database"
-    [ "$(scan_db "$SCRATCH/canary" "$SCRATCH/control/db")" -ge 1 ] ||
+    [ "$(rmake_scan_db "$SCRATCH/canary" "$SCRATCH/control/db")" -ge 1 ] ||
         die "scanner control: the database scanner missed a canary"
-    bash -c 'sleep 3; :' "$canary" &
-    local ctl=$!
-    sleep 0.5
-    [ -n "$(scan_argv "$SCRATCH/canary")" ] || die "scanner control: the argv scanner missed a canary"
-    kill "$ctl" 2>/dev/null
-    wait "$ctl" 2>/dev/null || true
+    rmake_argv_control "$SCRATCH/canary" || die "scanner control: the argv scanner missed a canary"
     grep -qF -f "$SCRATCH/pattern" "$SCRATCH/rmakerc" ||
         die "scanner control: the password pattern does not match the client config"
     # the key pattern must find every bus private key where it lies (the
@@ -663,35 +486,18 @@ con.commit()
     # ever planted in a process or a database)
     local k nk=0
     for k in "$BUS"/*.key; do
-        scan_files "$SCRATCH/pattern" "$BUS" | grep -qxF "$k" ||
+        rmake_scan_files "$SCRATCH/pattern" "$BUS" | grep -qxF "$k" ||
             die "scanner control: the pattern does not find the bus key $k"
         nk=$((nk + 1))
     done
     [ "$nk" -ge 3 ] || die "scanner control: only $nk bus keys"
     say buskey-control "$nk"
     # argv sampler: names and pids only, never the matching line
-    : > "$SCRATCH/argv.hits"
-    cat > "$SCRATCH/sampler.sh" <<'SH'
-#!/bin/bash
-# sampler.sh PATTERNFILE OUTFILE: every 0.2 s, who has a pattern in argv
-pat=$1
-out=$2
-while :; do
-    for f in $(grep -alF -f "$pat" /proc/[0-9]*/cmdline 2>/dev/null); do
-        p=${f#/proc/}
-        p=${p%/cmdline}
-        [ "$p" = "$$" ] || echo "$p:$(cat "/proc/$p/comm" 2>/dev/null)" >> "$out"
-    done
-    sleep 0.2
-done
-SH
-    setsid bash "$SCRATCH/sampler.sh" "$SCRATCH/pattern" "$SCRATCH/argv.hits" </dev/null >/dev/null 2>&1 &
-    SAMPLER_PID=$!
+    rmake_sampler_start "$SCRATCH/pattern" "$SCRATCH/argv.hits"
 }
 
 hosted_checks_end() {
-    kill -TERM -- "-$SAMPLER_PID" 2>/dev/null
-    SAMPLER_PID=
+    rmake_sampler_stop
     local n files
     n=$(sort -u "$SCRATCH/argv.hits" | wc -l | tr -d ' ')
     say leak-argv "$n"
@@ -702,36 +508,38 @@ hosted_checks_end() {
     [ "$n" -ge 1 ] || die "the bus tap saw no build command"
     grep -aq 'repositoryMap' "$SCRATCH/bus.raw" || die "the bus tap saw no job configuration"
     say bus-captured "$n build commands, $(stat -c %s "$SCRATCH/bus.raw") bytes"
-    n=$(scan_files "$SCRATCH/pattern" "$SCRATCH/bus.raw" | grep -c . || true)
+    n=$(rmake_scan_files "$SCRATCH/pattern" "$SCRATCH/bus.raw" | grep -c . || true)
     say leak-bus "$n"
-    n=$(scan_files "$SCRATCH/pattern" "$SCRATCH/rpc.reply" | grep -c . || true)
+    n=$(rmake_scan_files "$SCRATCH/pattern" "$SCRATCH/rpc.reply" | grep -c . || true)
     say leak-rpc "$n"
     # the SQLite files of the server: the job database, the repository, the proxy
     local dbs db total=0 c
-    dbs=$(sqlite_files)
+    dbs=$(rmake_sqlite_files)
     [ -n "$dbs" ] || die "no sqlite database below /srv/rmake or /var/lib/rmake"
     printf '%s\n' $dbs > "$SCRATCH/dblist"
     # logs and every other file of rMake's directories: the build logs below
     # /var/log/rmake, configuration, job contents
-    files=$(scan_files "$SCRATCH/pattern" /var/log/rmake /srv/rmake /var/lib/rmake |
+    # shellcheck disable=SC2086
+    files=$(rmake_scan_files "$SCRATCH/pattern" $RMAKE_SCAN_DIRS |
         grep -vxF -f "$SCRATCH/dblist" || true)
     n=$(printf '%s' "$files" | grep -c . || true)
     say leak-logs "$n"
     [ "$n" = 0 ] || echo "$files" | sed 's/^/driver: log leak: /' >&2
     # the job database: the SQL dump, and the raw bytes (journals included)
     for db in $dbs; do
-        c=$(scan_db "$SCRATCH/pattern" "$db")
+        c=$(rmake_scan_db "$SCRATCH/pattern" "$db")
         total=$((total + c))
         [ "$c" = 0 ] || echo "driver: db leak: $db" >&2
     done
-    files=$(scan_files "$SCRATCH/pattern" $dbs $(find /srv/rmake /var/lib/rmake -type f \
+    # shellcheck disable=SC2086
+    files=$(rmake_scan_files "$SCRATCH/pattern" $dbs $(find $RMAKE_SCAN_DIRS -type f \
         \( -name '*-wal' -o -name '*-journal' \) 2>/dev/null) || true)
     total=$((total + $(printf '%s' "$files" | grep -c . || true)))
     [ -z "$files" ] || echo "$files" | sed 's/^/driver: db file leak: /' >&2
     say leak-db "$total"
     # residual, informational: the credentials rMake copies into a chroot's
     # conaryrc for the cook (FR-5), if a chroot is still there
-    files=$(scan_files "$SCRATCH/pattern" /var/rmake/chroots/*/etc/conaryrc /var/rmake/chroots/*/tmp/conaryrc || true)
+    files=$(rmake_scan_files "$SCRATCH/pattern" /var/rmake/chroots/*/etc/conaryrc /var/rmake/chroots/*/tmp/conaryrc || true)
     say residual-chroot "$(printf '%s' "$files" | grep -c . || true)"
 }
 
@@ -740,7 +548,7 @@ hosted_checks_end() {
 # certificate and key, the CA certificate (never ca.key, server.key or the
 # client key) and the node's configuration, which holds the repository
 # accounts of the node (reposUser), so the directory is 0700 and the files 0600.
-HANDOFF_FILES="ca.crt $NODE_NAME.crt $NODE_NAME.key noderc"
+HANDOFF_FILES="ca.crt $RMAKE_NODE_NAME.crt $RMAKE_NODE_NAME.key noderc"
 # check_handoff: the handoff directory holds exactly HANDOFF_FILES
 check_handoff() {
     local listing
@@ -751,7 +559,7 @@ check_handoff() {
 write_handoff() {
     rm -rf "$E2E_HANDOFF"
     install -d -m 0700 "$E2E_HANDOFF"
-    cp "$BUS/ca.crt" "$BUS/$NODE_NAME.crt" "$BUS/$NODE_NAME.key" "$E2E_HANDOFF/"
+    cp "$BUS/ca.crt" "$BUS/$RMAKE_NODE_NAME.crt" "$BUS/$RMAKE_NODE_NAME.key" "$E2E_HANDOFF/"
     write_node_rc "$E2E_HANDOFF/noderc" "$NODE_BUS_DIR" "http://$E2E_SELF:$RMAKE_HTTP_PORT"
     chmod 0600 "$E2E_HANDOFF"/*
     check_handoff
@@ -789,7 +597,7 @@ run_node() {
     check_handoff
     # copy into this container, owned by rmake, then delete the handoff copy
     install -d -o rmake -g rmake -m 0700 "$NODE_BUS_DIR"
-    for f in ca.crt "$NODE_NAME.crt" "$NODE_NAME.key"; do
+    for f in ca.crt "$RMAKE_NODE_NAME.crt" "$RMAKE_NODE_NAME.key"; do
         install -o rmake -g rmake -m 0600 "$E2E_HANDOFF/$f" "$NODE_BUS_DIR/$f"
     done
     install -m 0600 "$E2E_HANDOFF/noderc" "$SCRATCH/noderc"
@@ -799,8 +607,8 @@ run_node() {
     # verifies the bus with the real ca.crt, so a failure of the second can
     # only be the bus judging the certificate.
     local other=$SCRATCH/otherca out
-    bus_certs ca "$other" || die "cannot make another CA"
-    bus_certs client "$other" cli || die "cannot make a certificate of another CA"
+    rmake_bus_cmd ca "$other" || die "cannot make another CA"
+    rmake_bus_cmd client "$other" cli || die "cannot make a certificate of another CA"
     out=$(python3 "$E2E/busprobe.py" plain "$E2E_PEER" "$BUS_PORT") || die "the bus did not refuse a plain client ($out)"
     say bus-plain "refused"
     out=$(python3 "$E2E/busprobe.py" wrongca "$E2E_PEER" "$BUS_PORT" "$other/cli.crt" "$other/cli.key" \
@@ -808,13 +616,13 @@ run_node() {
     say bus-wrongca "refused"
     start_node
     local chroot= build=
-    while kill -0 "$NODE_PID" 2>/dev/null; do
+    while kill -0 "$RMAKE_NODE_PID" 2>/dev/null; do
         if [ -z "$chroot" ] && grep -q 'Creating chroot' /var/log/rmake/rmake-node.log 2>/dev/null; then
             say chroot yes
             chroot=1
         fi
         if [ -z "$build" ] && grep -q 'Received build command' /var/log/rmake/rmake-node.log 2>/dev/null; then
-            say node-build "$NODE_NAME"
+            say node-build "$RMAKE_NODE_NAME"
             build=1
         fi
         sleep 1
@@ -865,7 +673,7 @@ if [ "$E2E_ROLE" = local ]; then
     # and the node, not the server, ran it
     grep -q 'Received build command' /var/log/rmake/rmake-node.log ||
         die "the node log shows no build command: the job did not run on the node"
-    say node-build "$NODE_NAME"
+    say node-build "$RMAKE_NODE_NAME"
 fi
 
 rmake commit "$JOB" -m "e2e commit" > "$SCRATCH/commit.out" 2>&1 || { cat "$SCRATCH/commit.out" >&2; die "rmake commit failed"; }
@@ -985,8 +793,8 @@ else
     [ -n "$building" ] || { cat "$SCRATCH/sleeper.q" >&2; die "the sleeper never reached Building"; }
     # let the cook start inside the chroot
     sleep 5
-    kill -KILL -- "-$NODE_PID" 2>/dev/null || die "cannot kill the node"
-    NODE_PID=
+    kill -KILL -- "-$RMAKE_NODE_PID" 2>/dev/null || die "cannot kill the node"
+    RMAKE_NODE_PID=
     kill_node_leftovers
     failed=
     for _ in $(seq 90); do
@@ -995,14 +803,14 @@ else
         sleep 2
     done
     [ -n "$failed" ] || { cat "$SCRATCH/sleeper.q" >&2; die "the job did not fail after the node was killed"; }
-    grep -q "$NODE_NAME" "$SCRATCH/sleeper.q" || {
-        cat "$SCRATCH/sleeper.q" >&2; die "the failure does not name the node $NODE_NAME"; }
-    say node-loss-failure "$(grep -m1 "$NODE_NAME" "$SCRATCH/sleeper.q" | tr -s ' ')"
+    grep -q "$RMAKE_NODE_NAME" "$SCRATCH/sleeper.q" || {
+        cat "$SCRATCH/sleeper.q" >&2; die "the failure does not name the node $RMAKE_NODE_NAME"; }
+    say node-loss-failure "$(grep -m1 "$RMAKE_NODE_NAME" "$SCRATCH/sleeper.q" | tr -s ' ')"
     # the server and the dispatcher survived, and forgot the node
-    kill -0 "$SERVER_PID" 2>/dev/null || die "the server died with the node"
+    kill -0 "$RMAKE_SERVER_PID" 2>/dev/null || die "the server died with the node"
     rmake ping > "$SCRATCH/ping.out" 2>&1 || die "rmake ping failed after the node was killed"
     rmake list nodes > "$SCRATCH/nodes.out" 2>&1 || true
-    ! grep -q "$NODE_NAME" "$SCRATCH/nodes.out" || {
+    ! grep -q "$RMAKE_NODE_NAME" "$SCRATCH/nodes.out" || {
         cat "$SCRATCH/nodes.out" >&2; die "the killed node is still listed"; }
     say node-loss ok
 fi

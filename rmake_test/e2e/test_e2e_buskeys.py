@@ -1,8 +1,9 @@
 """
 Fast checks (no driver run, no CAP_SYS_ADMIN) of the bus private key scan in
-driver.sh: its scan_files finds a key line planted in a file, the driver adds
-the key pattern to the pattern file all its scanners use, and it never
-prints key data.
+the shared host library (extra/rmake-host.sh): its rmake_scan_files finds a
+key line planted in a file, the driver builds the pattern file all its
+scanners use with the library's rmake_secret_pattern (password and key
+lines), and none of it prints key data.
 """
 import os
 import re
@@ -12,6 +13,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 DRIVER = os.path.join(HERE, 'driver.sh')
+LIB = os.path.join(ROOT, 'extra', 'rmake-host.sh')
 SCRIPT = os.path.join(ROOT, 'commands', 'rmake-bus-certs')
 
 
@@ -31,11 +33,8 @@ def _certs(tmp_path):
 
 
 def _scanFiles(pat, *paths):
-    text = open(DRIVER).read()
-    m = re.search(r'^scan_files\(\) \{.*?^\}\n', text, re.S | re.M)
-    assert m, 'driver.sh has no scan_files'
-    r = subprocess.run(['bash', '-c', m.group(0) + '\nscan_files "$@"', 'x',
-                        str(pat)] + [str(p) for p in paths],
+    r = subprocess.run(['bash', '-c', 'source "$1"; shift; rmake_scan_files "$@"',
+                        'x', LIB, str(pat)] + [str(p) for p in paths],
                        capture_output=True, text=True,
                        stdin=subprocess.DEVNULL)
     return r.stdout.split()
@@ -56,10 +55,41 @@ def test_scan_finds_a_planted_bus_key_line(tmp_path):
         str(p) for p in bus.glob('*.key'))
 
 
-def test_driver_adds_the_key_pattern_to_the_scan_pattern():
+def _secretPattern(out, pw, bus):
+    env = dict(os.environ, RMAKE_SRC=ROOT, PYTHONPATH=ROOT)
+    return subprocess.run(['bash', '-c', 'source "$1"; rmake_secret_pattern "$2" "$3" "$4"',
+                           'x', LIB, str(out), str(pw), str(bus)], env=env,
+                          capture_output=True, text=True,
+                          stdin=subprocess.DEVNULL)
+
+
+def test_secret_pattern_holds_password_and_key_lines(tmp_path):
+    bus, _ = _certs(tmp_path)
+    pw = tmp_path / 'pw'
+    pw.write_text('hunter-%s\n' % os.getpid())
+    out = tmp_path / 'pattern'
+    r = _secretPattern(out, pw, bus)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout == ''
+    assert (out.stat().st_mode & 0o777) == 0o600
+    lines = out.read_text().splitlines()
+    assert lines[0] == 'hunter-%s' % os.getpid()
+    assert len(lines) > 3
+    # no key material: it fails and leaves no pattern file
+    for k in bus.glob('*.key'):
+        k.unlink()
+    out.unlink()
+    r = _secretPattern(out, pw, bus)
+    assert r.returncode != 0 and not out.exists()
+    assert 'no bus key material' in r.stderr
+
+
+def test_driver_uses_the_shared_pattern_and_scanners():
     text = open(DRIVER).read()
-    assert re.search(r'rmake-bus-certs" key-pattern "\$BUS" "\$SCRATCH/keypattern"',
-                     text)
-    assert re.search(r'^\s*cat "\$SCRATCH/keypattern" >> "\$SCRATCH/pattern"$',
-                     text, re.M)
+    assert 'rmake_secret_pattern "$SCRATCH/pattern" "$PWFILE" "$BUS"' in text
     assert 'buskey-control' in text
+    # one implementation: the driver defines none of the scanners itself
+    for name in ('scan_files', 'scan_db', 'scan_argv', 'sqlite_files',
+                 'check_bus_bind'):
+        defined = re.search(r'^%s\(\) \{' % name, text, re.M)
+        assert (name == 'check_bus_bind') == bool(defined), name

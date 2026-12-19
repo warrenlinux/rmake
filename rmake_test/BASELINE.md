@@ -406,8 +406,9 @@ redirected output in a `finally`, which pytest's capture needs).
 
 ### The end-to-end build (own subsection, needs root and CAP_SYS_ADMIN)
 
-`rmake_test/e2e/` holds the recipe (`hello.recipe`, `hello.c`), `serverrc`,
-`noderc`, the driver (`driver.sh`) and the pytest test (`test_e2e.py`). It runs
+`rmake_test/e2e/` holds the recipe (`hello.recipe`, `hello.c`), the driver
+(`driver.sh`, which writes serverrc and noderc through `extra/rmake-host.sh`)
+and the pytest test (`test_e2e.py`). It runs
 only under `devenv/run-rmake --root`; under `devenv/run` its 4 tests are
 skipped (CapEff has no CAP_SYS_ADMIN, which implies non-root here):
 
