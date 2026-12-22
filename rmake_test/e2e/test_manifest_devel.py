@@ -4,8 +4,9 @@ prep-hosted-toolchain.sh (through Warren's commit-devel.sh) commits to
 localhost@bootstrap:fc45-devel.  The file is Warren's manifest format (no
 comments), so its derivation is checked here: every line of the toolchain
 (17 names) is the line of manifest.tsv (glibc-devel included, it is the build of the
-runtime glibc of the hosted fc45 label), the cmake closure (8 more names)
-is not in this test's local set, and the sysusers package that fc45's systemd
+runtime glibc of the hosted fc45 label), the cmake closure (8 more names) and
+the C++ compiler Warren builds gcc with (2 more) are not in this test's local
+set, and the sysusers package that fc45's systemd
 already provides is left out.  Needs no container capability, but needs the
 Warren checkout at $DISTRO (default /distro, else ../warren next to the rmake
 checkout): without it the whole module is skipped.
@@ -25,6 +26,8 @@ pytestmark = pytest.mark.skipif(not os.path.exists(DEVEL),
 # the cmake closure added for building zlib-ng-compat from source
 CMAKE = {'cmake', 'cmake-data', 'cmake-filesystem', 'emacs-filesystem',
          'jsoncpp', 'libuv', 'rhash', 'vim-filesystem'}
+# the C++ compiler that builds Warren's stage-1 gcc
+GXX = {'gcc-c++', 'libstdc++-devel'}
 SHA = re.compile(r'[0-9a-f]{64}')
 
 
@@ -40,11 +43,11 @@ def _read(name):
 
 def test_delta_is_a_subset_of_the_local_pins():
     full, devel = _read('manifest.tsv'), _read('manifest-devel.tsv')
-    assert len(devel) == 17 + len(CMAKE)
+    assert len(devel) == 17 + len(CMAKE) + len(GXX)
     assert list(devel) == sorted(devel)
     for name, row in devel.items():
         assert SHA.fullmatch(row[5]), name
-        if name in CMAKE:
+        if name in CMAKE | GXX:
             assert name not in full, name
         else:
             assert row == full[name], name
