@@ -108,7 +108,7 @@ def test_commit_and_rq(driverOutput):
 
 @pytest.mark.timeout(3600)
 def test_node_registers_and_builds(driverOutput):
-    """US-007: the build node registers under its configured name and the
+    """The build node registers under its configured name and the
     job runs on it."""
     m = _markers(driverOutput[1])
     assert m.get('node-name') == 'e2e-node', driverOutput[1][-6000:]

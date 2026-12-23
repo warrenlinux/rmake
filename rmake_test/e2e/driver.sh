@@ -1,5 +1,5 @@
 #!/bin/bash
-# End-to-end single-host build (US-005): a local Conary repository holding the
+# End-to-end single-host build: a local Conary repository holding the
 # build requirements as Warren's Fedora 45 capsules, rmake-server as root on a
 # Unix socket, a one-C-file recipe built in a chroot, committed, listed by
 # conary rq.  Prints "E2E <key>: <value>" lines that test_e2e.py checks.
@@ -570,7 +570,7 @@ hosted_checks_end() {
     [ -z "$files" ] || echo "$files" | sed 's/^/driver: db file leak: /' >&2
     say leak-db "$total"
     # residual, informational: the credentials rMake copies into a chroot's
-    # conaryrc for the cook (FR-5), if a chroot is still there
+    # conaryrc for the cook, if a chroot is still there
     files=$(rmake_scan_files "$SCRATCH/pattern" /var/rmake/chroots/*/etc/conaryrc /var/rmake/chroots/*/tmp/conaryrc || true)
     say residual-chroot "$(printf '%s' "$files" | grep -c . || true)"
 }
