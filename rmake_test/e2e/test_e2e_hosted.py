@@ -20,6 +20,14 @@ The checks that matter most: with a different CA the build fails with a
 certificate error (there is no option to turn verification off), and the
 repository password is in neither argv, nor rMake's logs, nor the job
 database.
+
+With E2E_TOOLCHAIN=warren in the environment the same file checks a build whose
+gcc, binutils, glibc and kernel headers are Warren's, from localhost@warren:1
+and :1-devel, and that hello runs and is marked BTI, PAC and GCS:
+
+    devenv/run-rmake --root env E2E_TOOLCHAIN=warren sh -c 'cd /scratch && \
+        python3 -m pytest -c /rmake/pytest.ini \
+        /rmake/rmake_test/e2e/test_e2e_hosted.py'
 """
 import os
 import re
@@ -67,6 +75,15 @@ def _tail(driverOutput):
     return driverOutput[1][-30000:]
 
 
+def _warren():
+    return os.environ.get('E2E_TOOLCHAIN') == 'warren'
+
+
+warrenOnly = pytest.mark.skipif(not _warren(),
+        reason='checks of an E2E_TOOLCHAIN=warren run')
+WARREN_LABELS = ('localhost@warren:1', 'localhost@warren:1-devel')
+
+
 @pytest.mark.timeout(3600)
 def test_driver_succeeds(driverOutput):
     assert driverOutput[0] == 0, _tail(driverOutput)
@@ -100,7 +117,13 @@ def test_build_requirements_come_from_the_hosted_capsules(driverOutput):
 @pytest.mark.timeout(3600)
 def test_toolchain_comes_from_the_devel_label(driverOutput):
     m = _markers(driverOutput[1])
+    # make, patch, tar, ... come from the devel label with either toolchain
     assert int(m.get('buildreqs-devel', '0')) > 0, _tail(driverOutput)
+    if _warren():
+        # and no gcc, glibc or glibc-devel of the bootstrap labels
+        for name in ('gcc', 'glibc', 'glibc-devel'):
+            assert m.get('buildreqs-' + name) == '', _tail(driverOutput)
+        return
     assert 'localhost@bootstrap:fc45-devel/' in m.get('buildreqs-gcc', ''), _tail(driverOutput)
     # runtime packages resolve to fc45: glibc is never taken from the devel label
     assert 'localhost@bootstrap:fc45/' in m.get('buildreqs-glibc', ''), _tail(driverOutput)
@@ -172,3 +195,48 @@ def test_bus_keys_are_part_of_the_scan(driverOutput):
 @pytest.mark.timeout(3600)
 def test_bus_speaks_tls_only(driverOutput):
     assert _markers(driverOutput[1]).get('bus-tls') == 'refused-plain', _tail(driverOutput)
+
+
+@warrenOnly
+@pytest.mark.timeout(3600)
+def test_warren_toolchain_is_the_stage_two_one(driverOutput):
+    m = _markers(driverOutput[1])
+    builds = {}
+    for trove in m.get('toolchain-troves', '').split():
+        name, _, build = trove.partition('=')
+        builds.setdefault(name, []).append(build)
+    for name in ('gcc', 'binutils', 'glibc', 'kernel-headers', 'gmp', 'mpfr',
+            'libmpc'):
+        assert name in builds, (name, _tail(driverOutput))
+    for name, found in builds.items():
+        assert len(found) == 1, (name, found)
+        label = found[0].split('/')[0]
+        # Fedora's python3 and coreutils need the libxcrypt capsule
+        if name == 'libxcrypt':
+            assert label == 'localhost@bootstrap:fc45', found
+        else:
+            assert label in WARREN_LABELS, (name, found)
+    assert m.get('chroot-stage1') == '0', _tail(driverOutput)
+
+
+@warrenOnly
+@pytest.mark.timeout(3600)
+def test_warren_libc_in_the_chroot_is_the_labels(driverOutput):
+    # troves may own the same path: the file itself says which glibc it was
+    m = _markers(driverOutput[1])
+    assert re.fullmatch('[0-9a-f]{64}', m.get('libc-label', '')), _tail(driverOutput)
+    assert m.get('libc-chroot') == m.get('libc-label'), _tail(driverOutput)
+
+
+@warrenOnly
+@pytest.mark.timeout(3600)
+def test_warren_hello_runs_and_is_marked(driverOutput):
+    m = _markers(driverOutput[1])
+    assert m.get('hello-runs') == 'hello from rmake', _tail(driverOutput)
+    assert m.get('hello-marks') == 'marked BTI PAC GCS: /hello', _tail(driverOutput)
+
+
+@warrenOnly
+@pytest.mark.timeout(3600)
+def test_warren_labels_unchanged(driverOutput):
+    assert _markers(driverOutput[1]).get('warren-labels') == 'unchanged', _tail(driverOutput)

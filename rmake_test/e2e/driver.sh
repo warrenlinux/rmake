@@ -27,6 +27,15 @@
 # named like the node, and a client certificate for rmakerc.  Hosted mode
 # also scans for the bus private keys, like for the repository password.
 #
+# E2E_TOOLCHAIN=warren (hosted mode only; default unset) takes gcc, binutils,
+# glibc and the kernel headers from Warren's source-built labels
+# localhost@warren:1 and :1-devel; make, patch, tar and the like still come from
+# fc45-devel, last on the path.  The recipe is hello-warren.recipe (as
+# hello.recipe in the job).  The run also checks the chroot's toolchain troves
+# (no capsule, none from 1-stage1) and its libc.so.6, installs the committed
+# hello with :1's glibc into a scratch root, runs it there, checks that it is
+# marked BTI, PAC and GCS, and that the localhost@warren:* labels are unchanged.
+#
 # E2E_ROLE=local (default) is all of the above in one container.  E2E_ROLE=server
 # and E2E_ROLE=node are the two halves of the two-container proof that
 # multihost.sh starts on a shared container network: the server half runs the
@@ -54,6 +63,10 @@ DISTRO=${DISTRO:-/distro}
 E2E_STATE=${E2E_STATE:-/build/rmake-e2e}
 E2E_REPO=${E2E_REPO:-local}
 case $E2E_REPO in local|hosted) ;; *) echo "driver: E2E_REPO must be local or hosted" >&2; exit 2;; esac
+E2E_TOOLCHAIN=${E2E_TOOLCHAIN:-}
+case $E2E_TOOLCHAIN in ''|warren) ;; *) echo "driver: E2E_TOOLCHAIN must be warren or unset" >&2; exit 2;; esac
+[ -z "$E2E_TOOLCHAIN" ] || [ "$E2E_REPO" = hosted ] ||
+    { echo "driver: E2E_TOOLCHAIN=$E2E_TOOLCHAIN needs E2E_REPO=hosted" >&2; exit 2; }
 E2E_ROLE=${E2E_ROLE:-local}
 case $E2E_ROLE in local|server|node) ;; *) echo "driver: E2E_ROLE must be local, server or node" >&2; exit 2;; esac
 if [ "$E2E_ROLE" != local ]; then
@@ -118,6 +131,8 @@ PWFILE=$VM_DIR/admin-password
 WRONG_CA=/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
 BOOTSTRAP_LABEL=localhost@bootstrap:fc45
 DEVEL_LABEL=localhost@bootstrap:fc45-devel
+WARREN_LABEL=localhost@warren:1
+WARREN_DEVEL_LABEL=localhost@warren:1-devel
 if [ "$E2E_REPO" = hosted ]; then
     for f in "$CA" "$PWFILE"; do
         [ -s "$f" ] || { echo "driver: $f is missing or empty; on the host run warren's repo-vm.sh up" >&2; exit 77; }
@@ -206,6 +221,14 @@ group_snapshot() {
     as_owner bash "$E2E/prep-hosted.sh" rq --full-versions --flavors --troves \
         "group-bootstrap=$BOOTSTRAP_LABEL" > "$1"
 }
+# every version on Warren's own labels
+warren_snapshot() {
+    local l
+    for l in localhost@warren:tools localhost@warren:1-stage1 "$WARREN_LABEL" "$WARREN_DEVEL_LABEL"; do
+        as_owner bash "$E2E/prep-hosted.sh" rq --full-versions --flavors --all-versions \
+            --install-label "$l" || return 1
+    done > "$1"
+}
 if [ "$E2E_REPO" = hosted ]; then
     chown "$owner" "$BOOT"
     chmod 0700 "$BOOT"
@@ -216,6 +239,11 @@ if [ "$E2E_REPO" = hosted ]; then
     group_snapshot "$SCRATCH/group.before" 2> "$SCRATCH/bootstrap.err" || {
         cat "$SCRATCH/bootstrap.err" >&2; die "cannot list group-bootstrap on the hosted repository"; }
     [ -s "$SCRATCH/group.before" ] || die "group-bootstrap is not on $BOOTSTRAP_LABEL"
+    if [ -n "$E2E_TOOLCHAIN" ]; then
+        warren_snapshot "$SCRATCH/warren.before" 2> "$SCRATCH/bootstrap.err" || {
+            cat "$SCRATCH/bootstrap.err" >&2; die "cannot list the warren labels"; }
+        grep -q "$WARREN_LABEL/" "$SCRATCH/warren.before" || die "$WARREN_LABEL lists no troves"
+    fi
     # the toolchain goes on its own label, after both snapshots
     as_owner bash "$E2E/prep-hosted-toolchain.sh" >&2 || die "committing the toolchain to $DEVEL_LABEL failed"
     as_owner bash "$E2E/prep-hosted.sh" prep >&2 || die "preparing the hosted repository failed"
@@ -269,9 +297,12 @@ repo_account() {
 write_client_rc() {
     if [ "$E2E_REPO" = hosted ]; then
         # the conary built from this checkout comes first: the hosted one predates it;
-        # the toolchain label is last, so a runtime name always resolves to fc45
+        # the toolchain label is last, so a runtime name always resolves to fc45.
+        # E2E_TOOLCHAIN=warren: Warren's source-built toolchain before both
+        local first=
+        [ -z "$E2E_TOOLCHAIN" ] || first="$WARREN_LABEL $WARREN_DEVEL_LABEL "
         rmake_write_rmakerc "$SCRATCH/rmakerc" localhost@rmake:e2e \
-            "localhost@rmake:support $BOOTSTRAP_LABEL $DEVEL_LABEL" "$REPO_URL" "$CA" \
+            "localhost@rmake:support $first$BOOTSTRAP_LABEL $DEVEL_LABEL" "$REPO_URL" "$CA" \
             "$POLICY_SRC/policy" "rMake End To End" e2e@example.invalid
     else
         rmake_write_rmakerc "$SCRATCH/rmakerc" localhost@rmake:e2e \
@@ -334,6 +365,7 @@ fi
 if [ "$E2E_ROLE" != node ]; then
 mkdir -p "$SCRATCH/job"
 cp "$E2E/hello.recipe" "$E2E/hello.c" "$SCRATCH/job/"
+[ -z "$E2E_TOOLCHAIN" ] || cp "$E2E/hello-$E2E_TOOLCHAIN.recipe" "$SCRATCH/job/hello.recipe"
 chmod 0755 "$SCRATCH" "$SCRATCH/job"
 fi
 # the client runs where the recipe is
@@ -676,6 +708,24 @@ if [ "$E2E_ROLE" = local ]; then
     say node-build "$RMAKE_NODE_NAME"
 fi
 
+# E2E_TOOLCHAIN=warren: what the chroot held, before anything is committed
+if [ -n "$E2E_TOOLCHAIN" ]; then
+    rmake query "$JOB" --info --troves --logs > "$SCRATCH/root.info" 2>&1 || die "rmake query of job $JOB failed"
+    python3 "$DISTRO/source_state.py" installing-blocks "$SCRATCH/root.info" > "$SCRATCH/root.troves" ||
+        die "cannot read the chroot troves of job $JOB"
+    sed 's/^/driver: chroot installing: /' "$SCRATCH/root.troves" >&2
+    checked=$(python3 "$DISTRO/source_state.py" refuse-toolchain-capsules "$SCRATCH/root.troves" \
+        --allow libxcrypt --require-label "$WARREN_LABEL" --require-label "$WARREN_DEVEL_LABEL") ||
+        die "the build root is not Warren's toolchain"
+    say toolchain-check "$checked"
+    builds=$(python3 "$DISTRO/source_state.py" toolchain-troves "$SCRATCH/root.troves") ||
+        die "cannot list the toolchain troves of job $JOB"
+    say toolchain-troves "$(tr '\n' ' ' <<< "$builds")"
+    say chroot-stage1 "$(grep -c '=localhost@warren:1-stage1/' "$SCRATCH/root.troves" || true)"
+    # the recipe prints the checksum of the libc it was built against
+    say libc-chroot "$(sed -n 's|^\([0-9a-f]\{64\}\)  /usr/lib64/libc\.so\.6$|\1|p' "$SCRATCH/root.info" | head -n 1)"
+fi
+
 rmake commit "$JOB" -m "e2e commit" > "$SCRATCH/commit.out" 2>&1 || { cat "$SCRATCH/commit.out" >&2; die "rmake commit failed"; }
 cat "$SCRATCH/commit.out" >&2
 say commit "$(tr '\n' ' ' < "$SCRATCH/commit.out")"
@@ -698,6 +748,27 @@ PY
     cat "$SCRATCH/rqfull.out" >&2
     say rqfull "$(sed -n 's/^hello=//p' "$SCRATCH/rqfull.out" | head -n 1)"
     say committed "$(grep -oE '^ +hello=[^[ ]+' "$SCRATCH/commit.out" | head -n 1 | sed 's/^ *hello=//')"
+
+    # E2E_TOOLCHAIN=warren: the committed hello, with Warren's glibc, in a
+    # scratch root
+    if [ -n "$E2E_TOOLCHAIN" ]; then
+        hroot=$SCRATCH/hello-root
+        mkdir "$hroot" "$SCRATCH/hello-bin"
+        chown "$owner" "$hroot"
+        version=$(sed -n 's/^hello=//p' "$SCRATCH/rqfull.out" | head -n 1)
+        [ -n "$version" ] || die "rq lists no hello on localhost@rmake:e2e"
+        as_owner bash "$E2E/prep-hosted.sh" install "$hroot" "hello=${version#/}" \
+            "glibc:lib=$WARREN_LABEL" > "$SCRATCH/hello.troves" || die "cannot install hello"
+        sed 's/^/driver: hello root: /' "$SCRATCH/hello.troves" >&2
+        grep -qF "glibc:lib=/$WARREN_LABEL/" "$SCRATCH/hello.troves" ||
+            die "the hello root does not hold glibc:lib of $WARREN_LABEL"
+        say libc-label "$(sha256sum "$hroot/usr/lib64/libc.so.6" | cut -d' ' -f1)"
+        say hello-runs "$(chroot "$hroot" /usr/lib/ld-linux-aarch64.so.1 /usr/bin/hello)"
+        cp "$hroot/usr/bin/hello" "$SCRATCH/hello-bin/"
+        marks=$(sh "$DISTRO/recipes/binutils/check-branch-protection.sh" "$SCRATCH/hello-bin") ||
+            die "hello is not marked BTI, PAC and GCS"
+        say hello-marks "$(head -n 1 <<< "$marks")"
+    fi
 
     # where the build requirements came from: the troves the job log shows
     # installed into the chroot
@@ -765,6 +836,11 @@ PY
     cmp -s "$SCRATCH/group.before" "$SCRATCH/group.after" ||
         die "group-bootstrap changed during the run"
     say group-bootstrap unchanged
+    if [ -n "$E2E_TOOLCHAIN" ]; then
+        warren_snapshot "$SCRATCH/warren.after" 2> /dev/null || die "cannot list the warren labels again"
+        cmp -s "$SCRATCH/warren.before" "$SCRATCH/warren.after" || die "a warren label changed during the run"
+        say warren-labels unchanged
+    fi
 else
     repo_conary rq hello --labels --install-label localhost@rmake:e2e > "$SCRATCH/rq.out"
     cat "$SCRATCH/rq.out" >&2

@@ -6,6 +6,10 @@
 #   prep-hosted.sh prep              commit the conary snapshot and conary-policy
 #                                    to localhost@rmake:support
 #   prep-hosted.sh rq ARGS...        conary rq ARGS... against the hosted repository
+#   prep-hosted.sh install ROOT TROVE...
+#                                    install TROVEs, without their dependencies,
+#                                    into ROOT (absent or empty) and list its
+#                                    troves; the repository is only read
 #
 # Nothing is ever written to the bootstrap label (localhost@bootstrap:fc45):
 # commit-capsules.sh is not run here (prep-hosted-toolchain.sh runs it, on
@@ -31,6 +35,18 @@ rq)
     repo_init
     repo_conary rq "$@"
     ;;
+install)
+    root=${1:?usage: prep-hosted.sh install ROOT TROVE...}
+    shift
+    repo_init
+    # conary 'update' into an empty root can fail in its download thread
+    echo 'threaded False' >> "$BOOT/conaryrc"
+    rc=0
+    repo_conary update "$@" --no-deps --root "$root" >&2 || rc=$?
+    # it exits 1 when the root has no ldconfig: the troves say what happened
+    echo "prep-hosted: conary update exit $rc" >&2
+    repo_conary query --full-versions --root "$root"
+    ;;
 prep)
     snapshot_conary
     export SRC=$SNAP PYTHONPATH=$SNAP
@@ -48,7 +64,7 @@ prep)
     }
     ;;
 *)
-    echo "usage: prep-hosted.sh prep | rq ARGS..." >&2
+    echo "usage: prep-hosted.sh prep | rq ARGS... | install ROOT TROVE..." >&2
     exit 2
     ;;
 esac

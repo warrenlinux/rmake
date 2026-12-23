@@ -1,0 +1,51 @@
+# The one-C-file recipe of driver.sh, E2E_TOOLCHAIN=warren (copied to the job as
+# hello.recipe): hello.recipe built by Warren's source toolchain.  gcc, glibc,
+# binutils and the kernel headers are named by component, as Warren's stage-2
+# recipes name them, so that no capsule of the bare names is pulled in; they
+# come from localhost@warren:1 and :1-devel, make and the like from
+# localhost@bootstrap:fc45-devel.
+class Hello(CPackageRecipe):
+    name = 'hello'
+    version = '1.0'
+
+    clearBuildReqs()
+    buildRequires = [
+        'gcc:runtime',
+        'gcc:devel',
+        'gcc:devellib',
+        'gcc:lib',
+        'glibc:runtime',
+        'glibc:lib',
+        'glibc:devel',
+        'glibc:devellib',
+        'binutils:runtime',
+        'binutils:lib',
+        'kernel-headers:devel',
+        'make',
+        'conary',
+        'conary-policy',
+        'python3',
+        'bash',
+        'coreutils',
+        'filesystem',
+        'findutils',
+        'gawk',
+        'grep',
+        'sed',
+        'tar',
+        'gzip',
+        'bzip2',
+        'xz',
+        'diffutils',
+        'patch',
+    ]
+
+    def setup(r):
+        r.addSource('hello.c')
+        # which compiler, linker and libc this is: driver.sh compares the sum
+        r.Run('gcc --version | head -n 1 && as --version | head -n 1 && '
+              'ld --version | head -n 1 && conary query --full-versions '
+              'gcc:runtime binutils:runtime glibc:lib && '
+              'sha256sum /usr/lib64/libc.so.6')
+        r.Run('gcc -O2 -o hello hello.c')
+        r.Install('hello', '%(bindir)s/hello', mode=0o755)
