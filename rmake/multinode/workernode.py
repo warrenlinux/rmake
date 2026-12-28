@@ -203,7 +203,7 @@ class WorkerNodeClient(nodeclient.NodeClient):
                                     slots=cfg.slots,
                                     jobTypes=cfg.jobTypes,
                                     buildFlavors=cfg.buildFlavors,
-                                    loadThreshold=cfg.loadThreshold,
+                                    loadThreshold=cfg.getLoadLimit(nodeInfo),
                                     nodeInfo=nodeInfo, chroots=chroots,
                                     chrootLimit=cfg.chrootLimit)
 

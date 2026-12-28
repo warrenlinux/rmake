@@ -74,13 +74,18 @@ class NodeConfiguration(servercfg.rMakeBuilderConfiguration):
     rmakeUrl          = (CfgString,   'unix:///var/lib/rmake/socket')
     jobTypes          = CfgLineList(CfgJobType), ['BUILD']
     buildFlavors      = CfgSet(CfgFlavor)
-    loadThreshold     = (CfgFloat, 2) # multiplied by the number of cpus
+    loadThreshold     = (CfgFloat, 2) # per cpu, see getLoadLimit
 
     # Repository accounts of this node, same syntax as reposUser in serverrc.
     # Job configurations cross the message bus without credentials, so the
     # node needs the account for the internal repository and for any
     # upstream repository its builds read from.
     reposUser         = CfgUserInfo
+
+    def getLoadLimit(self, nodeInfo):
+        """The load average above which this node gets no new work:
+        loadThreshold for each cpu of the machine."""
+        return self.loadThreshold * max(1, len(nodeInfo.cpus))
 
     def __init__(self, readConfigFiles = False, ignoreErrors = False):
         self.setIgnoreErrors(ignoreErrors)
