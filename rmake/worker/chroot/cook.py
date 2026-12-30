@@ -35,7 +35,6 @@ from rmake import compat
 from rmake.failure import BuildFailed
 from rmake.lib import flavorutil
 from rmake.lib import logfile
-from rmake.lib import pipereader
 from rmake.lib import recipeutil
 from rmake.lib.apiutils import thaw, freeze
 
@@ -124,7 +123,7 @@ def cookTrove(cfg, repos, logger, name, version, flavorList, targetLabel,
     # ignore child output problems
     signal.signal(signal.SIGTTOU, signal.SIG_IGN)
 
-    inF, outF = pipereader.makePipes()
+    inF, outF = _makeFailureFile(cfg.root + '/tmp')
     pid = os.fork()
     if not pid:
         try:
@@ -164,6 +163,22 @@ def cookTrove(cfg, repos, logger, name, version, flavorList, targetLabel,
         return logPath, pid, (results, pid, inF, csFile)
 
 
+def _makeFailureFile(dir):
+    """
+    Return two descriptors, to read and to write, of an unnamed file for the
+    reason of a failed cook.  The reason is read after the cook process has
+    ended, so it cannot go through a pipe: a pipe holds 64 KiB, and a process
+    with a longer reason would wait forever for a reader.
+    """
+    with tempfile.TemporaryFile(dir=dir) as f:
+        inF = os.dup(f.fileno())
+        try:
+            return inF, os.dup(f.fileno())
+        except OSError:
+            os.close(inF)
+            raise
+
+
 def getResults(results, pid, inF, csFile):
     (gotResult, status) = os.waitpid(pid, os.WNOHANG)
     if not gotResult:
@@ -181,6 +196,8 @@ def getResults(results, pid, inF, csFile):
         results.setFailureReason(BuildFailed('Build exited with signal %s' % results.getExitSignal()))
     else:
         errReason = []
+        # the cook process wrote through the same file offset
+        os.lseek(inF, 0, os.SEEK_SET)
         buffer = os.read(inF, 1024)
         while buffer:
             errReason.append(buffer)
@@ -237,8 +254,9 @@ def _buildFailed(failureFd, errMsg, traceBack=''):
     frz = '\002'.join(str(x) for x in freeze('FailureReason',
                                 BuildFailed(errMsg, traceBack)))
     if failureFd is not None:
-        os.write(failureFd, frz.encode('utf-8'))
-        os.close(failureFd)
+        # closes the descriptor; writes everything, os.write may not
+        with os.fdopen(failureFd, 'wb') as f:
+            f.write(frz.encode('utf-8'))
     os._exit(1)
 
 def _cookTrove(cfg, repos, name, version, flavorList, targetLabel,
